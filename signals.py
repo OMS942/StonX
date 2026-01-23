@@ -1,0 +1,7 @@
+from PySide6.QtCore import QObject, Signal
+
+class ClientSignals(QObject):
+    price_update = Signal(int, bytes, float, float)
+    login_result = Signal(bool, str)
+    snapshot = Signal(int, object, int, object)
+    order_result = Signal(int, str, float, float, float)

@@ -1,0 +1,38 @@
+QWidget {
+    background-color: #0f172a;
+    color: #e5e7eb;
+    font-family: Segoe UI;
+    font-size: 13px;
+}
+
+QLineEdit {
+    background: #020617;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 8px;
+}
+
+QLineEdit:focus {
+    border: 1px solid #38bdf8;
+}
+
+QPushButton {
+    background: #2563eb;
+    border-radius: 6px;
+    padding: 10px;
+    font-weight: bold;
+}
+
+QPushButton:hover {
+    background: #1d4ed8;
+}
+
+QLabel#Title {
+    font-size: 20px;
+    font-weight: bold;
+}
+
+QLabel#Status {
+    color: #f87171;
+}
+

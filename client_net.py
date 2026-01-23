@@ -1,0 +1,125 @@
+import socket
+import threading
+import protocol
+import struct
+from datetime import datetime
+import candle
+from signals import ClientSignals
+from PySide6.QtCore import Signal
+
+MCAST_GRP = '224.0.0.1'
+PORT = 5000
+MAGIC = b'StonX'
+VER = 0.1
+COOKIE = 1
+
+class StonXClient():
+    def __init__(self):
+        self.is_connected = False
+        self.is_logged_in = False
+        self.running = True
+        self.tcp_port = None
+        self.tcp_ip = None
+
+        self.sock_UDP = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock_UDP.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock_UDP.bind(('', PORT))
+
+        group = socket.inet_aton(MCAST_GRP)
+        mreq = struct.pack('4sL', group, socket.INADDR_ANY)
+        self.sock_UDP.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+
+        self.sock_TCP = None
+
+        self.signals = ClientSignals()
+
+    def discover_server(self):
+        message = protocol.pack_discovery_req(MAGIC, VER, COOKIE)
+        self.sock_UDP.sendto(message, (MCAST_GRP, PORT))
+
+    def start_listen_udp(self):
+        t = threading.Thread(target=self.udp_loop, daemon=True)
+        t.start()
+
+    def udp_loop(self):
+        while self.running:
+            try:
+                data, addr = self.sock_UDP.recvfrom(1024)
+                m_type, m_len = protocol.unpack_header(data[:3])
+                payload = data[3:3 + m_len]
+
+                if m_type == protocol.MSG_DISCOVERY_RESP:
+                    m_magic, m_ver, m_tcp_port, m_cookie = protocol.unpack_discovery_resp(payload)
+                    self.tcp_port = m_tcp_port
+                    self.tcp_ip = addr[0]
+                    print(f"Znaleziono serwer StonX pod adresem: {addr}")
+
+                elif m_type == protocol.MSG_PRICE_UPDATE:
+                    if self.is_logged_in:
+                        seq, ticker, price, ts = protocol.unpack_price_update(payload)
+                        self.signals.price_update.emit(seq, ticker.decode('utf-8'), price, ts)
+
+            except Exception as e:
+                print("UDP error:", e)
+
+
+
+    def connect_and_login(self, ip, port, login, password):
+        try:
+            self.sock_TCP = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock_TCP.connect((ip, port))
+
+            message = protocol.pack_login_req(login, password)
+            self.sock_TCP.sendall(message)
+
+            t = threading.Thread(target=self.tcp_loop, daemon=True)
+            t.start()
+
+        except Exception as e:
+            print(f"Błąd połączenia: {e}")
+
+    def place_order(self, order_type, ticker, amount):
+        #order_type: BUY =  0, SELL = 1
+        try:
+            message = protocol.pack_order_req(order_type, ticker, amount)
+            self.sock_TCP.sendall(message)
+            print("Wysłano zlecenie po TCP")
+
+        except Exception as e:
+            print(f"Błąd wysyłania zlecenia: {e}")
+
+    def tcp_loop(self):
+        try:
+            while self.running:
+                header = protocol.recv_exact(self.sock_TCP, 3)
+                if not header: 
+                    break                   
+                m_type, m_len = protocol.unpack_header(header)
+                payload = protocol.recv_exact(self.sock_TCP, m_len)
+                if not payload: 
+                    break
+
+                if m_type == protocol.MSG_RESPONSE:
+                    state, code = protocol.unpack_response(payload)
+                    success = (state == 0)
+                    msg_text = protocol.ERROR_MESSAGES.get(code, "Unknown")
+                                          
+                    self.is_logged_in = success
+                    if not success:
+                        self.sock_TCP.close()
+
+                    self.signals.login_result.emit(success, msg_text)
+
+                elif m_type == protocol.MSG_SNAPSHOT:
+                    last_seq, history, balance, stocks = protocol.unpack_snapshot(payload)
+                    self.signals.snapshot.emit(last_seq, history, balance, stocks)
+
+
+                elif m_type == protocol.MSG_ORDER_RESP:
+                    status, ticker, stock_amount, avg_price, current_balance = protocol.unpack_order_resp(payload)
+                    self.signals.order_result.emit(status, ticker.decode('ascii'), avg_price, stock_amount, current_balance)
+
+
+
+        except Exception as e:
+            print(f"TCP Error: {e}")
