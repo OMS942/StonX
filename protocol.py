@@ -51,7 +51,6 @@ HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 def unpack_header(data):
     return struct.unpack(HEADER_FORMAT, data)
 
-#price_update
 def pack_price_update(seq_num, ticker, price, timestamp):
     payload = struct.pack("!I5sdd", seq_num, ticker.encode('ascii'), price, timestamp)
     header = struct.pack(HEADER_FORMAT, MSG_PRICE_UPDATE, len(payload))
@@ -156,9 +155,7 @@ def unpack_snapshot_req(data):
     return struct.unpack("!B", data)
 
 def pack_snapshot(last_seq, price_history, balance, stocks):
-
     payload = bytearray()
-
     payload.extend(struct.pack("!IdI", last_seq, balance, len(price_history)))
 
     for ts, price in price_history:
@@ -166,14 +163,12 @@ def pack_snapshot(last_seq, price_history, balance, stocks):
 
     payload.extend(struct.pack("!I", len(stocks)))
 
-
     for ticker, stock_info in stocks.items():
         ticker_bytes = ticker.encode('utf-8')
         payload.extend(struct.pack("!H", len(ticker_bytes)))  # uint16 length
         payload.extend(ticker_bytes)
         payload.extend(struct.pack("!d", stock_info["amount"]))
         payload.extend(struct.pack("!d", stock_info["avg_price"]))
-
 
         # --- GLOBAL HEADER ---
     header = struct.pack(HEADER_FORMAT, MSG_SNAPSHOT, len(payload))
@@ -196,16 +191,13 @@ def unpack_snapshot(data):
     offset += 4
 
     for _ in range(stocks_length):
-        print("test unpacku")
         ticker_length = struct.unpack("!H", data[offset:offset+2])[0]
-        print("unpack działa")
         offset = offset + 2
         ticker = data[offset:offset+ticker_length].decode('utf-8')
         offset += ticker_length
         amount, avg_price = struct.unpack("!dd", data[offset:offset+16])
         offset += 16
         stocks[ticker] = {'amount': amount, 'avg_price': avg_price}
-
         
     return last_seq, prices, balance, stocks
 

@@ -3,7 +3,7 @@ import socket
 import threading
 import time
 import struct
-from datetime import datetime
+import logging
 from server_core import ExchangeEngine
 
 HOST = ''
@@ -14,6 +14,15 @@ VER = 0.1
 COOKIE = 1
 MCAST_GRP = '224.0.0.1'
 TTL = 1
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.FileHandler("server.log"), # Zapis do pliku
+        logging.StreamHandler()            # Wypisywanie na ekran
+    ]
+)
 
 engine = ExchangeEngine()
 
@@ -29,9 +38,9 @@ def udp_listen(sock):
                 sock.sendto(response, addr)
         except socket.timeout:
             continue
-        except Exception as e:
+        except Exception:
             if engine.running:
-                print(f"Błąd UDP Listen: {e}")
+                logging.exception(f"Błąd UDP Listen")
 
 def udp_send(sock):
     while engine.running:
@@ -39,13 +48,13 @@ def udp_send(sock):
             message = protocol.pack_price_update(*engine.update_price())
             sock.sendto(message, (MCAST_GRP, PORT_UDP))
             time.sleep(0.25)            
-        except Exception as e:
+        except Exception:
             if engine.running:
                 time.sleep(0.25)
-                print(f"Błąd UDP Send: {e}")
+                logging.exception(f"Błąd UDP Send")
 
 def client_handle(conn, addr):
-        print(f"Połączono klienta TCP: {addr}")
+        logging.info(f"Połączono klienta TCP: {addr}")
         authenticated_user = None
         try:
              while engine.running:
@@ -69,14 +78,14 @@ def client_handle(conn, addr):
 
                         authenticated_user = login
 
-                        print(f"Zalogowano {login}, wysłano snapshot.")
+                        logging.info(f"Zalogowano {login}, wysłano snapshot.")
                     else:
                         response = protocol.pack_response(1, 1)
                         conn.sendall(response)
-                        print(f"Nieudane logowanie: {login}")
+                        logging.info(f"Nieudane logowanie: {login}")
 
                 elif m_type == protocol.MSG_ORDER_REQ:
-                    print("Odebrano żadanie zlecenia")
+                    logging.info("Odebrano żadanie zlecenia")
                     if authenticated_user is None:
                         response = protocol.pack_response(1, 403)
                         conn.sendall(response)
@@ -89,7 +98,7 @@ def client_handle(conn, addr):
                     conn.sendall(response)
 
                 elif m_type == protocol.MSG_SNAPSHOT_REQ:
-                    print("Odebrano żadanie snapshotu")
+                    logging.info("Odebrano żadanie snapshotu")
                     if authenticated_user is None:
                         response = protocol.pack_response(1, 403)
                         conn.sendall(response)
@@ -98,8 +107,8 @@ def client_handle(conn, addr):
                     snapshot = protocol.pack_snapshot(*engine.get_snapshot(authenticated_user))
                     conn.sendall(snapshot)
 
-        except Exception as e:
-            print(f"Błąd połączenia TCP z {addr}: {e}")
+        except Exception:
+            logging.exception(f"Błąd połączenia TCP z {addr}")
 
         finally:
             conn.close()
@@ -114,9 +123,9 @@ def tcp_listen(sock):
             thread.start()
         except socket.timeout:
             continue
-        except Exception as e:
+        except Exception:
             if engine.running:
-                print(f"Błąd TCP Accept: {e}")
+                logging.exception(f"Błąd TCP Accept")
 
 def main():
     sock_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -142,8 +151,6 @@ def main():
     udp_listen_thread.start()
     udp_sending_thread.start()
     tcp_listen_thread.start()
-
-   
 
     try:
         while True:

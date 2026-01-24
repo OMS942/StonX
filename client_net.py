@@ -2,16 +2,23 @@ import socket
 import threading
 import protocol
 import struct
-from datetime import datetime
-import candle
+import logging
 from signals import ClientSignals
-from PySide6.QtCore import Signal
 
 MCAST_GRP = '224.0.0.1'
 PORT = 5000
 MAGIC = b'StonX'
 VER = 0.1
 COOKIE = 1
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.FileHandler("server.log"), # Zapis do pliku
+        logging.StreamHandler()            # Wypisywanie na ekran
+    ]
+)
 
 class StonXClient():
     def __init__(self):
@@ -52,17 +59,15 @@ class StonXClient():
                     m_magic, m_ver, m_tcp_port, m_cookie = protocol.unpack_discovery_resp(payload)
                     self.tcp_port = m_tcp_port
                     self.tcp_ip = addr[0]
-                    print(f"Znaleziono serwer StonX pod adresem: {addr}")
+                    logging.info(f"Znaleziono serwer StonX pod adresem: {addr}")
 
                 elif m_type == protocol.MSG_PRICE_UPDATE:
                     if self.is_logged_in:
                         seq, ticker, price, ts = protocol.unpack_price_update(payload)
                         self.signals.price_update.emit(seq, ticker.decode('utf-8'), price, ts)
 
-            except Exception as e:
-                print("UDP error:", e)
-
-
+            except Exception:
+                logging.exception("UDP error")
 
     def connect_and_login(self, ip, port, login, password):
         try:
@@ -75,27 +80,27 @@ class StonXClient():
             t = threading.Thread(target=self.tcp_loop, daemon=True)
             t.start()
 
-        except Exception as e:
-            print(f"Błąd połączenia: {e}")
+        except Exception:
+            logging.exception(f"Błąd połączenia")
 
     def place_order(self, order_type, ticker, amount):
         #order_type: BUY =  0, SELL = 1
         try:
             message = protocol.pack_order_req(order_type, ticker, amount)
             self.sock_TCP.sendall(message)
-            print("Wysłano zlecenie po TCP")
+            logging.info("Wysłano zlecenie po TCP")
 
-        except Exception as e:
-            print(f"Błąd wysyłania zlecenia: {e}")
+        except Exception:
+            logging.exception(f"Błąd wysyłania zlecenia")
 
     def get_snapshot(self):
         try:
             message = protocol.pack_snapshot_req()
             self.sock_TCP.sendall(message)
-            print("Wysłano żadanie snapshotu po TCP")
+            logging.info("Wysłano żadanie snapshotu po TCP")
 
-        except Exception as e:
-            print(f"Błąd wysyłania zlecenia: {e}")
+        except Exception:
+            logging.exception(f"Błąd wysyłania zlecenia")
 
     def tcp_loop(self):
         try:
@@ -128,7 +133,5 @@ class StonXClient():
                     status, ticker, stock_amount, avg_price, current_balance = protocol.unpack_order_resp(payload)
                     self.signals.order_result.emit(status, ticker.decode('ascii'), avg_price, stock_amount, current_balance)
 
-
-
-        except Exception as e:
-            print(f"TCP Error: {e}")
+        except Exception:
+            logging.exception(f"TCP Error")
