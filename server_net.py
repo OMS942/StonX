@@ -21,7 +21,7 @@ def udp_listen(sock):
     while engine.running:
         try:
             data, addr = sock.recvfrom(4096)
-            header = data[:3]
+            header = data[:5]
             m_type, m_len = protocol.unpack_header(header)
 
             if m_type == protocol.MSG_DISCOVERY_REQ:
@@ -41,6 +41,7 @@ def udp_send(sock):
             time.sleep(0.25)            
         except Exception as e:
             if engine.running:
+                time.sleep(0.25)
                 print(f"Błąd UDP Send: {e}")
 
 def client_handle(conn, addr):
@@ -48,7 +49,7 @@ def client_handle(conn, addr):
         authenticated_user = None
         try:
              while engine.running:
-                header = protocol.recv_exact(conn, 3)
+                header = protocol.recv_exact(conn, 5)
                 if not header:
                     break
 
@@ -86,7 +87,16 @@ def client_handle(conn, addr):
 
                     response = protocol.pack_order_resp(0 if result else 1, ticker.encode('ascii'), avg_price, stock_amount, balance)
                     conn.sendall(response)
-                
+
+                elif m_type == protocol.MSG_SNAPSHOT_REQ:
+                    print("Odebrano żadanie snapshotu")
+                    if authenticated_user is None:
+                        response = protocol.pack_response(1, 403)
+                        conn.sendall(response)
+                        continue
+
+                    snapshot = protocol.pack_snapshot(*engine.get_snapshot(authenticated_user))
+                    conn.sendall(snapshot)
 
         except Exception as e:
             print(f"Błąd połączenia TCP z {addr}: {e}")

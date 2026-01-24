@@ -5,3 +5,4 @@ class ClientSignals(QObject):
     login_result = Signal(bool, str)
     snapshot = Signal(int, object, int, object)
     order_result = Signal(int, str, float, float, float)
+    snapshot_req = Signal()

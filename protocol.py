@@ -8,7 +8,7 @@ MSG_REGISTER_REQ = 3
 MSG_ORDER_REQ = 4
 MSG_ORDER_RESP = 5
 MSG_SNAPSHOT = 6
-MSG_ACCOUNT = 7
+MSG_SNAPSHOT_REQ = 7
 MSG_DISCOVERY_REQ = 8
 MSG_DISCOVERY_RESP = 9
 MSG_ERROR = 10
@@ -45,7 +45,7 @@ ERROR_MESSAGES = {
 }
 
 #Header
-HEADER_FORMAT = "!BH"
+HEADER_FORMAT = "!BI"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 
 def unpack_header(data):
@@ -145,6 +145,16 @@ def pack_response(status, code):
 def unpack_response(data):
     return struct.unpack("!BB", data)
 
+def pack_snapshot_req():
+    payload = struct.pack("!B", 123)
+
+    header = struct.pack(HEADER_FORMAT, MSG_SNAPSHOT_REQ, len(payload))
+
+    return header + payload
+
+def unpack_snapshot_req(data):
+    return struct.unpack("!B", data)
+
 def pack_snapshot(last_seq, price_history, balance, stocks):
 
     payload = bytearray()
@@ -186,7 +196,9 @@ def unpack_snapshot(data):
     offset += 4
 
     for _ in range(stocks_length):
+        print("test unpacku")
         ticker_length = struct.unpack("!H", data[offset:offset+2])[0]
+        print("unpack działa")
         offset = offset + 2
         ticker = data[offset:offset+ticker_length].decode('utf-8')
         offset += ticker_length

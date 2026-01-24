@@ -35,10 +35,10 @@ class ExchangeEngine:
         with self.lock:
             user_account = self.accounts[user]
             user_stocks = user_account["stocks"]
+            stock_info = user_stocks.get(ticker, {"amount": 0.0, "avg_price": 0.0})
 
-            # Sprawdzenie, czy ticker istnieje na giełdzie
-            if ticker not in self.ticker:
-                return False, protocol.TICKER_ERR
+            if ticker not in self.ticker or amount <= 0:
+                return False, ticker, stock_info["amount"], stock_info["avg_price"], user_account["balance"]
 
             if order_type == protocol.BUY_ORDER:
                 current_price = self.apply_price_impact(self.current_price[ticker], amount, impact_per_unit=0.0002)
@@ -46,8 +46,6 @@ class ExchangeEngine:
 
                 # Sprawdzenie salda
                 if user_account["balance"] >= total_cost:
-                    stock_info = user_stocks.get(ticker, {"amount": 0.0, "avg_price": 0.0})
-
                     old_amount = stock_info["amount"]
                     old_avg_price = stock_info["avg_price"]
 

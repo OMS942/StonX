@@ -5,6 +5,7 @@ from PySide6.QtCore import QObject, Signal
 class ClientState(QObject):
     portfolio_updated = Signal()
     balance_updated = Signal(float)
+    trade_message = Signal(str, bool)
 
     def __init__(self):
         super().__init__()
@@ -27,20 +28,22 @@ class ClientState(QObject):
         self.portfolio_updated.emit()
 
     def handle_trade_confirmation(self, status, ticker, avg_price, amount, balance):
-        print(self.portfolio)
+        self.balance = balance
         if status == 0:
+            self.trade_message.emit("Wykonano zlecenie", status)
+
+
             if amount > 0:  # BUY
-                self.balance = balance
                 self.portfolio[ticker] = {'amount': amount, 'avg_price': avg_price}
 
             if amount <= 0:  # SELL
-                self.balance = balance
                 if ticker in self.portfolio:
                     self.portfolio[ticker]['amount'] = -1 * amount
                     if self.portfolio[ticker]['amount'] <= 0:
                         del self.portfolio[ticker]
-
+        else:
+            self.trade_message.emit("Nie udało się wykonać zlecenia", status)
 
         #zrobić obsługe jak sie wysypie
-            self.balance_updated.emit(self.balance)
-            self.portfolio_updated.emit()
+        self.balance_updated.emit(self.balance)
+        self.portfolio_updated.emit()

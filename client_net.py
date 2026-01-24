@@ -45,8 +45,8 @@ class StonXClient():
         while self.running:
             try:
                 data, addr = self.sock_UDP.recvfrom(1024)
-                m_type, m_len = protocol.unpack_header(data[:3])
-                payload = data[3:3 + m_len]
+                m_type, m_len = protocol.unpack_header(data[:5])
+                payload = data[5:5 + m_len]
 
                 if m_type == protocol.MSG_DISCOVERY_RESP:
                     m_magic, m_ver, m_tcp_port, m_cookie = protocol.unpack_discovery_resp(payload)
@@ -88,10 +88,19 @@ class StonXClient():
         except Exception as e:
             print(f"Błąd wysyłania zlecenia: {e}")
 
+    def get_snapshot(self):
+        try:
+            message = protocol.pack_snapshot_req()
+            self.sock_TCP.sendall(message)
+            print("Wysłano żadanie snapshotu po TCP")
+
+        except Exception as e:
+            print(f"Błąd wysyłania zlecenia: {e}")
+
     def tcp_loop(self):
         try:
             while self.running:
-                header = protocol.recv_exact(self.sock_TCP, 3)
+                header = protocol.recv_exact(self.sock_TCP, 5)
                 if not header: 
                     break                   
                 m_type, m_len = protocol.unpack_header(header)

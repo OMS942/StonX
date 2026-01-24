@@ -1,4 +1,5 @@
 import sys
+import time
 from datetime import datetime
 
 import protocol
@@ -46,7 +47,7 @@ class ChartWidget(QWidget):
         self.plot = pg.PlotWidget()
         top_layout.addWidget(self.plot, 4)
 
-        self.orders = OrderWidget()
+        self.orders = OrderWidget(client_state)
         top_layout.addWidget(self.orders, 1)
 
         main_layout.addLayout(top_layout, 4)
@@ -105,6 +106,7 @@ class MainWindow(QMainWindow):
         # sygnały klienta (JEDYNA droga komunikacji)
         self.client.signals.price_update.connect(self.handle_price)
         self.client.signals.login_result.connect(self.handle_login)
+        self.client.signals.snapshot_req.connect(self.client.get_snapshot)
         self.client.signals.snapshot.connect(self.client_state.handle_snapshot)
         self.client.signals.snapshot.connect(self.handle_snapshot)
         self.client.signals.order_result.connect(self.client_state.handle_trade_confirmation)
@@ -130,6 +132,12 @@ class MainWindow(QMainWindow):
         if self.syncing:
             self.buffered_ticks.append((seq, ticker, price, ts))
             return
+
+        if self.last_seq != seq - 1:
+            self.client.signals.snapshot_req.emit()
+            self.syncing = True
+
+        self.last_seq = seq
 
         self.one_sec.on_tick(ts, price)
         # emit bieżącej świeczki

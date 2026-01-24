@@ -123,12 +123,7 @@ class PositionsWidget(QWidget):
             item_pnl.setForeground(QColor("#ff5252"))  # Czerwony
 
     def close_position(self, ticker, amount):
-        print(f"[GUI] Zamykanie pozycji {ticker}, ilość {amount}")
-        # 1 = SELL w Twoim protokole
-        # Funkcja send_order musi istnieć w StonXClient
         try:
-            # Zakładam, że masz metodę send_order w kliencie sieciowym
-            # Jeśli robisz to "na piechotę", wstaw tu pack_order_req i sendall
             self.net.place_order(1, ticker, amount)
         except Exception as e:
             print(f"Błąd wysyłania zlecenia: {e}")
