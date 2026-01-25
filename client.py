@@ -79,7 +79,7 @@ class MainWindow(QMainWindow):
         self.client_state = client_state
 
         # agregatory świec
-        self.one_sec = TickAggregator(1)
+        self.one_sec = TickAggregator(20)
         self.one_min = CandleAggregator(60)
         self.last_len_sec = 0
         self.last_len_min = 0
@@ -158,7 +158,7 @@ class MainWindow(QMainWindow):
     def handle_snapshot(self, last_seq, history, _balance, _history_positions):
         self.last_seq = last_seq
         candle_signal.clear_chart.emit()
-        self.one_sec = TickAggregator(1)
+        self.one_sec = TickAggregator(20)
         self.last_len_sec = 0
 
         for ts, price in history:
@@ -192,8 +192,11 @@ def load_style(app):
 if __name__ == "__main__":
     client = StonXClient()
     client_state = ClientState()
-    client.discover_server()
     client.start_listen_udp()
+    client.start_discovery_loop()
+
+    while client.tcp_ip is None:
+        time.sleep(0.2)
 
     app = QApplication(sys.argv)
     load_style(app)

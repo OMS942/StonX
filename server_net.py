@@ -9,9 +9,6 @@ from server_core import ExchangeEngine
 HOST = ''
 PORT_UDP = 5000
 PORT_TCP = 5001
-MAGIC = b'StonX'
-VER = 0.1
-COOKIE = 1
 MCAST_GRP = '224.0.0.1'
 TTL = 1
 
@@ -34,8 +31,8 @@ def udp_listen(sock):
             m_type, m_len = protocol.unpack_header(header)
 
             if m_type == protocol.MSG_DISCOVERY_REQ:
-                response = protocol.pack_discovery_resp(MAGIC, VER, PORT_TCP, COOKIE)
-                sock.sendto(response, addr)
+                response = protocol.pack_discovery_resp(PORT_TCP)
+                sock.sendto(response, (MCAST_GRP, PORT_UDP))
         except socket.timeout:
             continue
         except Exception:
@@ -94,7 +91,7 @@ def client_handle(conn, addr):
                     order_type, ticker, amount = protocol.unpack_order_req(payload)
                     result, ticker, avg_price, stock_amount, balance = engine.process_order(authenticated_user, order_type, ticker.decode('ascii'), amount)
 
-                    response = protocol.pack_order_resp(0 if result else 1, ticker.encode('ascii'), avg_price, stock_amount, balance)
+                    response = protocol.pack_order_resp(0 if result else 1, ticker, avg_price, stock_amount, balance)
                     conn.sendall(response)
 
                 elif m_type == protocol.MSG_SNAPSHOT_REQ:

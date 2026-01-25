@@ -173,7 +173,7 @@ class ExchangeEngine:
                 side: 0 dla BUY, 1 dla SELL
                 """
         # Obliczamy siłę wpływu (np. 10 000 jednostek to 100% impactu bazowego)
-        impact_factor = (amount / 1000.0)
+        impact_factor = (amount / 100.0)
 
         if side == 1:  # SELL - Panika
             # 1. Nagły skok trendu w dół (inicjuje pociągnięcie lawiny)

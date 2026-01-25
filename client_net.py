@@ -1,5 +1,7 @@
 import socket
 import threading
+import time
+
 import protocol
 import struct
 import logging
@@ -7,9 +9,6 @@ from signals import ClientSignals
 
 MCAST_GRP = '224.0.0.1'
 PORT = 5000
-MAGIC = b'StonX'
-VER = 0.1
-COOKIE = 1
 
 logging.basicConfig(
     level=logging.INFO,
@@ -24,6 +23,7 @@ class StonXClient():
     def __init__(self):
         self.is_connected = False
         self.is_logged_in = False
+        self.server_found = False
         self.running = True
         self.tcp_port = None
         self.tcp_ip = None
@@ -31,6 +31,7 @@ class StonXClient():
         self.sock_UDP = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock_UDP.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock_UDP.bind(('', PORT))
+        self.sock_UDP.settimeout(3)
 
         group = socket.inet_aton(MCAST_GRP)
         mreq = struct.pack('4sL', group, socket.INADDR_ANY)
@@ -40,9 +41,20 @@ class StonXClient():
 
         self.signals = ClientSignals()
 
-    def discover_server(self):
-        message = protocol.pack_discovery_req(MAGIC, VER, COOKIE)
-        self.sock_UDP.sendto(message, (MCAST_GRP, PORT))
+    def start_discovery_loop(self):
+        t = threading.Thread(target=self.discovery_loop, daemon=True)
+        t.start()
+
+    def discovery_loop(self):
+        while self.running and not self.server_found:
+            try:
+                logging.info("Wysyłam DISCOVERY...")
+                message = protocol.pack_discovery_req()
+                self.sock_UDP.sendto(message, (MCAST_GRP, PORT))
+            except Exception:
+                logging.exception("Discovery error")
+
+            time.sleep(2)
 
     def start_listen_udp(self):
         t = threading.Thread(target=self.udp_loop, daemon=True)
@@ -56,15 +68,16 @@ class StonXClient():
                 payload = data[5:5 + m_len]
 
                 if m_type == protocol.MSG_DISCOVERY_RESP:
-                    m_magic, m_ver, m_tcp_port, m_cookie = protocol.unpack_discovery_resp(payload)
-                    self.tcp_port = m_tcp_port
+                    m_tcp_port = protocol.unpack_discovery_resp(payload)
+                    self.tcp_port = m_tcp_port[0]
                     self.tcp_ip = addr[0]
+                    self.server_found = True
                     logging.info(f"Znaleziono serwer StonX pod adresem: {addr}")
 
                 elif m_type == protocol.MSG_PRICE_UPDATE:
                     if self.is_logged_in:
                         seq, ticker, price, ts = protocol.unpack_price_update(payload)
-                        self.signals.price_update.emit(seq, ticker.decode('utf-8'), price, ts)
+                        self.signals.price_update.emit(seq, ticker.decode('ascii'), price, ts)
 
             except Exception:
                 logging.exception("UDP error")
@@ -116,7 +129,7 @@ class StonXClient():
                 if m_type == protocol.MSG_RESPONSE:
                     state, code = protocol.unpack_response(payload)
                     success = (state == 0)
-                    msg_text = protocol.ERROR_MESSAGES.get(code, "Unknown")
+                    msg_text = protocol.MESSAGES.get(code, "Unknown")
                                           
                     self.is_logged_in = success
                     if not success:
