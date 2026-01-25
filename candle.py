@@ -11,14 +11,6 @@ class Candle:
         self.low = min(self.low, price)
         self.close = price
 
-    def merge(self, other):
-        if self.start is None:
-            self == other
-        else:
-            self.high = max(self.high, other.high)
-            self.low = min(self.low, other.low)
-            self.close = other.close
-
 class TickAggregator:
     def __init__(self, interval):
         self.interval = interval
@@ -36,9 +28,6 @@ class TickAggregator:
         else:
             self.closed.append(self.current)
             self.current = Candle(timestamp, price)
-
-    def current_candle(self):
-        return self.current
 
 class CandleAggregator:
     def __init__(self, interval):
