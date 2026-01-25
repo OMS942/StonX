@@ -2,11 +2,6 @@ import pyqtgraph as pg
 import numpy as np
 
 class CandlestickChart:
-    """
-    Wydajny wykres świecowy do PyQtGraph.
-    Brak redraw(), brak clear(), brak lagów.
-    """
-
     def __init__(self, plot_widget: pg.PlotWidget, max_candles: int = 500):
         self.plot = plot_widget
         self.max_candles = max_candles
@@ -17,10 +12,6 @@ class CandlestickChart:
         self.plot.showGrid(x=True, y=True)
         self.plot.setLabel("left", "Cena")
         self.plot.setLabel("bottom", "Czas")
-
-        # optymalizacje
-        #self.plot.setClipToView(True)
-        #self.plot.setDownsampling(auto=True)
 
         # ---------- elementy graficzne (TWORZONE RAZ) ----------
         self.wick_item = pg.PlotDataItem(pen=pg.mkPen(width=1))
@@ -59,12 +50,6 @@ class CandlestickChart:
         self.live_candle = None
         self.live_wick.setData([], [])
         self.live_bar.setOpts(x=[], height=[], y0=[], brushes=[])
-
-    # =========================================================
-
-    def update_live_candle(self, candle):
-        self.live_candle = candle
-        self._update_live()
 
     # =========================================================
 
@@ -110,7 +95,9 @@ class CandlestickChart:
     # =============================
     # RYSOWANIE LIVE
     # =============================
-    def _update_live(self):
+
+    def update_live_candle(self, candle):
+        self.live_candle = candle
         if not self.live_candle:
             return
 

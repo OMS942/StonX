@@ -1,35 +1,21 @@
 import sys
 import time
-from datetime import datetime
-
-import protocol
-from candle import TickAggregator, CandleAggregator
-from client_net import StonXClient
-
-from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget,
-    QHBoxLayout, QStackedWidget, QVBoxLayout
-)
-from PySide6.QtCore import QObject, Signal
-
 import pyqtgraph as pg
+
+from candle import TickAggregator, CandleAggregator
+from signals import CandleSignals
+from client_net import StonXClient
 from gui.plots import CandlestickChart
 from gui.login_widget import LoginWidget
 from gui.order_widget import OrderWidget
 from gui.positions_gui import PositionsWidget
 from client_state import ClientState
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget,
+    QHBoxLayout, QStackedWidget, QVBoxLayout
+)
 
-# =======================
-# SYGNAŁ ŚWIEC
-# =======================
-
-class CandleSignal(QObject):
-    new_candle = Signal(object)
-    live_candle = Signal(object)
-    clear_chart = Signal()
-
-candle_signal = CandleSignal()
-
+candle_signal = CandleSignals()
 
 # =======================
 # WIDOK WYKRESU
@@ -103,7 +89,7 @@ class MainWindow(QMainWindow):
         # sygnały GUI
         self.login_widget.login_requested.connect(self.do_login)
 
-        # sygnały klienta (JEDYNA droga komunikacji)
+        # sygnały klienta
         self.client.signals.price_update.connect(self.handle_price)
         self.client.signals.login_result.connect(self.handle_login)
         self.client.signals.snapshot_req.connect(self.client.get_snapshot)
@@ -144,16 +130,19 @@ class MainWindow(QMainWindow):
         if self.one_sec.current:
             candle_signal.live_candle.emit(self.one_sec.current)  # nowy sygnał dla live
 
+
         # jeśli zamknięto świeczkę sekundową
         if len(self.one_sec.closed) != self.last_len_sec:
             closed_candle = self.one_sec.closed[-1]
             candle_signal.new_candle.emit(closed_candle)
+
 
             self.one_min.on_candle(closed_candle)
             self.last_len_sec = len(self.one_sec.closed)
 
             if len(self.one_min.closed) != self.last_len_min:
                 self.last_len_min = len(self.one_min.closed)
+
 
     def handle_snapshot(self, last_seq, history, _balance, _history_positions):
         self.last_seq = last_seq

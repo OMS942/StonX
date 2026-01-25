@@ -1,4 +1,3 @@
-# client_state.py
 from PySide6.QtCore import QObject, Signal
 
 class ClientState(QObject):
@@ -12,8 +11,7 @@ class ClientState(QObject):
         self.balance = 0.0
         self.orders_history = []
 
-    # --- Metody aktualizujące stan (wywoływane przez sieć) ---
-
+    # --- Metody aktualizujące stan ---
     def handle_snapshot(self, _last_seq, _history, balance, history_positions):
         self.balance = balance
         self.portfolio = {}

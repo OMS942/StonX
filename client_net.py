@@ -1,7 +1,6 @@
 import socket
 import threading
 import time
-
 import protocol
 import struct
 import logging
@@ -10,12 +9,13 @@ from signals import ClientSignals
 MCAST_GRP = '224.0.0.1'
 PORT = 5000
 
+# --- Logging ---
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(message)s',
     handlers=[
-        logging.FileHandler("server.log"), # Zapis do pliku
-        logging.StreamHandler()            # Wypisywanie na ekran
+        logging.FileHandler("server.log"),
+        logging.StreamHandler()
     ]
 )
 
@@ -48,7 +48,7 @@ class StonXClient():
     def discovery_loop(self):
         while self.running and not self.server_found:
             try:
-                logging.info("Wysyłam DISCOVERY...")
+                logging.info("Sending DISCOVERY...")
                 message = protocol.pack_discovery_req()
                 self.sock_UDP.sendto(message, (MCAST_GRP, PORT))
             except Exception:
@@ -72,7 +72,7 @@ class StonXClient():
                     self.tcp_port = m_tcp_port[0]
                     self.tcp_ip = addr[0]
                     self.server_found = True
-                    logging.info(f"Znaleziono serwer StonX pod adresem: {addr}")
+                    logging.info(f"Found StonX server at: {addr}")
 
                 elif m_type == protocol.MSG_PRICE_UPDATE:
                     if self.is_logged_in:
@@ -94,33 +94,34 @@ class StonXClient():
             t.start()
 
         except Exception:
-            logging.exception(f"Błąd połączenia")
+            logging.exception(f"Connection error")
 
     def place_order(self, order_type, ticker, amount):
         #order_type: BUY =  0, SELL = 1
         try:
             message = protocol.pack_order_req(order_type, ticker, amount)
             self.sock_TCP.sendall(message)
-            logging.info("Wysłano zlecenie po TCP")
+            logging.info("Order placed via TCP")
 
         except Exception:
-            logging.exception(f"Błąd wysyłania zlecenia")
+            logging.exception(f"Failed to place order")
 
     def get_snapshot(self):
         try:
             message = protocol.pack_snapshot_req()
             self.sock_TCP.sendall(message)
-            logging.info("Wysłano żadanie snapshotu po TCP")
+            logging.info("Snapshot request sent via TCP")
 
         except Exception:
-            logging.exception(f"Błąd wysyłania zlecenia")
+            logging.exception(f"Failed to get snapshot")
 
     def tcp_loop(self):
         try:
             while self.running:
                 header = protocol.recv_exact(self.sock_TCP, 5)
                 if not header: 
-                    break                   
+                    break
+
                 m_type, m_len = protocol.unpack_header(header)
                 payload = protocol.recv_exact(self.sock_TCP, m_len)
                 if not payload: 

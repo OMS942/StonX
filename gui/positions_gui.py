@@ -35,22 +35,15 @@ class PositionsWidget(QWidget):
         self.layout.addWidget(self.table)
 
         # --- Podłączenie Sygnałów ---
-        # 1. Gdy zmieni się portfolio (kupno/sprzedaż) -> przebuduj tabelę
-        self.state.portfolio_updated.connect(self.rebuild_table)
+        self.state.portfolio_updated.connect(self._rebuild_table)
+        self.state.balance_updated.connect(self._update_balance_label)
+        self.net.signals.price_update.connect(self._on_price_tick)
 
-        # 2. Gdy zmieni się balans -> zaktualizuj napis
-        self.state.balance_updated.connect(self.update_balance_label)
-
-        # 3. Gdy przychodzi tick cenowy (UDP) -> aktualizuj P/L
-        # Uwaga: Ten sygnał musi przychodzić z NET (bo tam jest UDP loop)
-        self.net.signals.price_update.connect(self.on_price_tick)
-
-    def update_balance_label(self, new_balance):
+    def _update_balance_label(self, new_balance):
         self.lbl_balance.setText(f"Saldo: {new_balance:.2f} USD")
 
-    def rebuild_table(self):
+    def _rebuild_table(self):
         self.table.setRowCount(0)
-        """Czyści tabelę i buduje ją od nowa na podstawie ClientState."""
         self.table.setRowCount(0)
         self.row_map.clear()
 
@@ -79,9 +72,7 @@ class PositionsWidget(QWidget):
             btn_close.clicked.connect(lambda checked, t=ticker, a=amount: self.close_position(t, a))
             self.table.setCellWidget(row_idx, 5, btn_close)
 
-    def on_price_tick(self, seq, ticker, price, ts):
-        """Wywoływane przy KAŻDYM ticku z UDP. Musi być szybkie."""
-        # Jeśli nie mamy tego tickera w tabeli, ignorujemy
+    def _on_price_tick(self, seq, ticker, price, ts):
         if ticker not in self.row_map:
             return
 
@@ -89,7 +80,8 @@ class PositionsWidget(QWidget):
 
         # Pobieramy dane o pozycji ze STANU (nie z tabeli, bo stringi są wolne)
         pos_data = self.state.portfolio.get(ticker)
-        if not pos_data: return  # Zabezpieczenie
+        if not pos_data:
+            return  # Zabezpieczenie
 
         avg_price = pos_data['avg_price']
         amount = pos_data['amount']
@@ -102,7 +94,7 @@ class PositionsWidget(QWidget):
         if avg_price > 0:
             pnl_percent = ((price - avg_price) / avg_price) * 100
 
-        # Aktualizacja GUI (tylko 2 komórki)
+        # Aktualizacja GUI
         item_price = self.table.item(row, 3)
         if not item_price:
             item_price = QTableWidgetItem()

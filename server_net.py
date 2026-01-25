@@ -16,8 +16,8 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(message)s',
     handlers=[
-        logging.FileHandler("server.log"), # Zapis do pliku
-        logging.StreamHandler()            # Wypisywanie na ekran
+        logging.FileHandler("server.log"),
+        logging.StreamHandler()
     ]
 )
 
@@ -37,7 +37,7 @@ def udp_listen(sock):
             continue
         except Exception:
             if engine.running:
-                logging.exception(f"Błąd UDP Listen")
+                logging.exception(f"UDP Listen Error")
 
 def udp_send(sock):
     while engine.running:
@@ -48,10 +48,10 @@ def udp_send(sock):
         except Exception:
             if engine.running:
                 time.sleep(0.25)
-                logging.exception(f"Błąd UDP Send")
+                logging.exception(f"UDP Send Error")
 
 def client_handle(conn, addr):
-        logging.info(f"Połączono klienta TCP: {addr}")
+        logging.info(f"Client connected via TCP: {addr}")
         authenticated_user = None
         try:
              while engine.running:
@@ -75,14 +75,14 @@ def client_handle(conn, addr):
 
                         authenticated_user = login
 
-                        logging.info(f"Zalogowano {login}, wysłano snapshot.")
+                        logging.info(f"Logged in {login}, sent snapshot")
                     else:
                         response = protocol.pack_response(1, 1)
                         conn.sendall(response)
-                        logging.info(f"Nieudane logowanie: {login}")
+                        logging.info(f"Login Failed: {login}")
 
                 elif m_type == protocol.MSG_ORDER_REQ:
-                    logging.info("Odebrano żadanie zlecenia")
+                    logging.info("Recived order request")
                     if authenticated_user is None:
                         response = protocol.pack_response(1, 403)
                         conn.sendall(response)
@@ -95,7 +95,7 @@ def client_handle(conn, addr):
                     conn.sendall(response)
 
                 elif m_type == protocol.MSG_SNAPSHOT_REQ:
-                    logging.info("Odebrano żadanie snapshotu")
+                    logging.info("Recived snapshot request")
                     if authenticated_user is None:
                         response = protocol.pack_response(1, 403)
                         conn.sendall(response)
@@ -105,7 +105,7 @@ def client_handle(conn, addr):
                     conn.sendall(snapshot)
 
         except Exception:
-            logging.exception(f"Błąd połączenia TCP z {addr}")
+            logging.exception(f"Connection error via TCP with {addr}")
 
         finally:
             conn.close()
@@ -122,7 +122,7 @@ def tcp_listen(sock):
             continue
         except Exception:
             if engine.running:
-                logging.exception(f"Błąd TCP Accept")
+                logging.exception(f"TCP Accept Error")
 
 def main():
     sock_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

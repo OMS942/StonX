@@ -51,17 +51,14 @@ class ExchangeEngine:
                 current_price = self.current_price[ticker]
                 total_cost = amount * current_price
 
-                # Sprawdzenie salda
                 if user_account["balance"] >= total_cost:
                     current_price = self.apply_price_impact(ticker, amount, 0)
                     old_amount = stock_info["amount"]
                     old_avg_price = stock_info["avg_price"]
 
-                    # Nowa średnia cena zakupu
                     new_amount = old_amount + amount
                     new_avg_price = ((old_amount * old_avg_price) + total_cost) / new_amount if new_amount != 0 else 0.0
 
-                    # Aktualizacja stanu
                     user_stocks[ticker] = {"amount": new_amount, "avg_price": new_avg_price}
                     user_account["balance"] -= total_cost
 
@@ -81,10 +78,8 @@ class ExchangeEngine:
                     current_price = self.apply_price_impact(ticker, amount, 1)
                     new_amount = current_amount - amount
 
-                    # Jeśli sprzedajemy wszystko, resetujemy avg_price
                     new_avg_price = current_avg_price if new_amount > 0 else 0.0
 
-                    # Aktualizacja stanu
                     user_stocks[ticker] = {"amount": new_amount, "avg_price": new_avg_price}
                     user_account["balance"] += amount * current_price
 
@@ -111,7 +106,7 @@ class ExchangeEngine:
         if self.regime_duration <= 0:
             # Losujemy nowy stan: 60% nuda, 20% pompa, 20% zrzut
             rand = random.random()
-            if rand < 0.6:
+            if rand < 0.5:
                 self.regime = 0  # Boczniak
                 self.target_trend = 0.0
                 self.regime_duration = random.randint(20, 100)  # Trwa długo
@@ -152,7 +147,7 @@ class ExchangeEngine:
 
         # Szansa na "Black Swan" (nagły skok o 3 sigmy) - 1% szans
         if random.random() < 0.01:
-            shock *= 5.0  # Wywali wykres w kosmos w górę lub w dół
+            shock *= random.choice([+4, -6])
 
         # 5. Matematyka GBM ze zmiennymi parametrami
         # mu = current_trend

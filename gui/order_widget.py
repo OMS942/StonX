@@ -5,7 +5,6 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Signal, Qt
 
 class OrderWidget(QWidget):
-    # Signal do wysyłania zlecenia: order_type (0=BUY,1=SELL), ticker, amount
     order_requested = Signal(int, str, float)
 
     def __init__(self, client_state):
