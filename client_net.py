@@ -6,7 +6,7 @@ import struct
 import logging
 from signals import ClientSignals
 
-MCAST_GRP = '224.0.0.1'
+MCAST_GRP = '239.255.0.1'
 PORT = 5000
 
 # --- Logging ---
@@ -29,16 +29,23 @@ class StonXClient():
         self.tcp_port = None
         self.tcp_ip = None
 
-        self.sock_UDP = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock_UDP.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock_UDP.bind(('', PORT))
-        self.sock_UDP.settimeout(3)
+        self.sock_UDP_disc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock_UDP_disc.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock_UDP_disc.bind(('', PORT))
+        self.sock_UDP_disc.settimeout(3)
 
         group = socket.inet_aton(MCAST_GRP)
         mreq = struct.pack('4sL', group, socket.INADDR_ANY)
-        self.sock_UDP.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        self.sock_UDP_disc.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+
+        self.sock_UDP_feed = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock_UDP_feed.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock_UDP_feed.bind(('', PORT))
+        self.sock_UDP_feed.settimeout(3)
+        self.sock_UDP_feed.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
 
         self.sock_TCP = None
+        self.tcp_send_lock = threading.Lock()
 
     def start_discovery_loop(self):
         t = threading.Thread(target=self.discovery_loop, daemon=True)
@@ -49,7 +56,7 @@ class StonXClient():
             try:
                 logging.info("Sending DISCOVERY...")
                 message = protocol.pack_discovery_req()
-                self.sock_UDP.sendto(message, (MCAST_GRP, PORT))
+                self.sock_UDP_disc.sendto(message, (MCAST_GRP, PORT))
             except Exception:
                 logging.exception("Discovery error")
 
@@ -62,7 +69,7 @@ class StonXClient():
     def udp_loop(self):
         while self.running:
             try:
-                data, addr = self.sock_UDP.recvfrom(1024)
+                data, addr = self.sock_UDP_feed.recvfrom(1024)
                 m_type, m_len = protocol.unpack_header(data[:5])
                 payload = data[5:5 + m_len]
 
@@ -87,7 +94,9 @@ class StonXClient():
             self.sock_TCP.connect((ip, port))
 
             message = protocol.pack_login_req(login, password)
-            self.sock_TCP.sendall(message)
+
+            with self.tcp_send_lock:
+                self.sock_TCP.sendall(message)
 
             t = threading.Thread(target=self.tcp_loop, daemon=True)
             t.start()
@@ -99,7 +108,9 @@ class StonXClient():
         #order_type: BUY =  0, SELL = 1
         try:
             message = protocol.pack_order_req(order_type, ticker, amount)
-            self.sock_TCP.sendall(message)
+
+            with self.tcp_send_lock:
+                self.sock_TCP.sendall(message)
             logging.info("Order placed via TCP")
 
         except Exception:
@@ -108,7 +119,9 @@ class StonXClient():
     def get_snapshot(self):
         try:
             message = protocol.pack_snapshot_req()
-            self.sock_TCP.sendall(message)
+
+            with self.tcp_send_lock:
+                self.sock_TCP.sendall(message)
             logging.info("Snapshot request sent via TCP")
 
         except Exception:

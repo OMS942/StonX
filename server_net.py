@@ -9,7 +9,7 @@ from server_core import ExchangeEngine
 HOST = ''
 PORT_UDP = 5000
 PORT_TCP = 5001
-MCAST_GRP = '224.0.0.1'
+MCAST_GRP = '239.255.0.1'
 TTL = 1
 
 logging.basicConfig(
@@ -125,24 +125,27 @@ def tcp_listen(sock):
                 logging.exception(f"TCP Accept Error")
 
 def main():
-    sock_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock_udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, struct.pack('b', TTL))
-    sock_udp.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
-    sock_udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock_udp.bind(('', PORT_UDP))
+    sock_udp_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock_udp_rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock_udp_rx.bind(('', PORT_UDP))
 
     group = socket.inet_aton(MCAST_GRP)
     mreq = struct.pack('4sl', group, socket.INADDR_ANY)
-    sock_udp.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-    sock_udp.settimeout(1)
+    sock_udp_rx.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+    sock_udp_rx.settimeout(1)
+
+    sock_udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock_udp_tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, struct.pack('b', TTL))
+    sock_udp_tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton('0.0.0.0'))
+    sock_udp_tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
 
     sock_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock_tcp.bind(('0.0.0.0', PORT_TCP))
     sock_tcp.listen()
 
-    udp_listen_thread = threading.Thread(target=udp_listen, args=(sock_udp,), daemon=True)
-    udp_sending_thread = threading.Thread(target=udp_send, args=(sock_udp,), daemon=True)
+    udp_listen_thread = threading.Thread(target=udp_listen, args=(sock_udp_rx,), daemon=True)
+    udp_sending_thread = threading.Thread(target=udp_send, args=(sock_udp_tx,), daemon=True)
     tcp_listen_thread = threading.Thread(target=tcp_listen, args=(sock_tcp,), daemon=True)
 
     udp_listen_thread.start()
@@ -156,7 +159,8 @@ def main():
         engine.running = False
 
     sock_tcp.close()
-    sock_udp.close()
+    sock_udp_rx.close()
+    sock_udp_tx.close()
 
 if __name__ == '__main__':
     main()
