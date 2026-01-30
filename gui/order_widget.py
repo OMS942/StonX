@@ -29,18 +29,18 @@ class OrderWidget(QWidget):
 
         # --- Główny layout ---
         main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(3)  # mniejszy spacing
+        main_layout.setSpacing(3)
         main_layout.setContentsMargins(5, 5, 5, 5)
 
         # Ticker
         lbl_ticker = QLabel("Ticker")
-        lbl_ticker.setContentsMargins(0, 0, 0, 0)  # usuwa dolny margines
+        lbl_ticker.setContentsMargins(0, 0, 0, 0)
         main_layout.addWidget(lbl_ticker)
         main_layout.addWidget(self.ticker)
 
         # Ilość
         lbl_amount = QLabel("Ilość")
-        lbl_amount.setContentsMargins(0, 0, 0, 0)  # usuwa dolny margines
+        lbl_amount.setContentsMargins(0, 0, 0, 0)
         main_layout.addWidget(lbl_amount)
         main_layout.addWidget(self.amount)
 

@@ -1,6 +1,5 @@
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QTableWidget,
                                QTableWidgetItem, QPushButton, QHeaderView, QLabel)
-from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 
 
@@ -8,10 +7,10 @@ class PositionsWidget(QWidget):
     def __init__(self, client_state, client_net):
         super().__init__()
 
-        self.state = client_state  # Dostęp do danych (portfolio)
-        self.net = client_net  # Dostęp do sieci (żeby wysłać zlecenie zamknięcia)
+        self.state = client_state
+        self.net = client_net
 
-        self.row_map = {}  # Szybka mapa: "BTC" -> wiersz 0
+        self.row_map = {}
 
         # --- Layout ---
         self.layout = QVBoxLayout(self)
@@ -26,11 +25,10 @@ class PositionsWidget(QWidget):
         self.table.setColumnCount(6)
         self.table.setHorizontalHeaderLabels(["Ticker", "Ilość", "Śr. Cena", "Akt. Cena", "Zysk/Strata", "Akcja"])
 
-        # Rozciąganie kolumn
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)  # Ilość wąska
-        header.setSectionResizeMode(5, QHeaderView.ResizeToContents)  # Guzik wąski
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(5, QHeaderView.ResizeToContents)
 
         self.layout.addWidget(self.table)
 
@@ -51,7 +49,7 @@ class PositionsWidget(QWidget):
 
         for row_idx, (ticker, data) in enumerate(portfolio.items()):
             self.table.insertRow(row_idx)
-            self.row_map[ticker] = row_idx  # Zapamiętujemy, w którym wierszu jest dany ticker
+            self.row_map[ticker] = row_idx
 
             amount = data['amount']
             avg_price = data['avg_price']
@@ -62,13 +60,13 @@ class PositionsWidget(QWidget):
             self.table.setItem(row_idx, 2, QTableWidgetItem(f"{avg_price:.2f}"))
 
             # Placeholdery dla danych dynamicznych
-            self.table.setItem(row_idx, 3, QTableWidgetItem("---"))  # Akt. cena
-            self.table.setItem(row_idx, 4, QTableWidgetItem("---"))  # P/L
+            self.table.setItem(row_idx, 3, QTableWidgetItem("---"))
+            self.table.setItem(row_idx, 4, QTableWidgetItem("---"))
 
             # Guzik Zamknij Pozycję
             btn_close = QPushButton("X")
             btn_close.setStyleSheet("background-color: #d32f2f; color: white; font-weight: bold;")
-            # Lambda, żeby przekazać konkretny ticker i ilość do funkcji
+
             btn_close.clicked.connect(lambda checked, t=ticker, a=amount: self.close_position(t, a))
             self.table.setCellWidget(row_idx, 5, btn_close)
 
@@ -78,15 +76,13 @@ class PositionsWidget(QWidget):
 
         row = self.row_map[ticker]
 
-        # Pobieramy dane o pozycji ze STANU (nie z tabeli, bo stringi są wolne)
         pos_data = self.state.portfolio.get(ticker)
         if not pos_data:
-            return  # Zabezpieczenie
+            return
 
         avg_price = pos_data['avg_price']
         amount = pos_data['amount']
 
-        # Matematyka
         value_now = price * amount
         cost_basis = avg_price * amount
         pnl = value_now - cost_basis
@@ -94,7 +90,6 @@ class PositionsWidget(QWidget):
         if avg_price > 0:
             pnl_percent = ((price - avg_price) / avg_price) * 100
 
-        # Aktualizacja GUI
         item_price = self.table.item(row, 3)
         if not item_price:
             item_price = QTableWidgetItem()
@@ -108,7 +103,6 @@ class PositionsWidget(QWidget):
 
         item_pnl.setText(f"{pnl:.2f} ({pnl_percent:.1f}%)")
 
-        # Kolorowanie
         if pnl >= 0:
             item_pnl.setForeground(QColor("#00e676"))  # Jasny zielony
         else:

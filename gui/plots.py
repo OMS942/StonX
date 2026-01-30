@@ -13,7 +13,7 @@ class CandlestickChart:
         self.plot.setLabel("left", "Cena")
         self.plot.setLabel("bottom", "Czas")
 
-        # ---------- elementy graficzne (TWORZONE RAZ) ----------
+        # ---------- elementy graficzne ----------
         self.wick_item = pg.PlotDataItem(pen=pg.mkPen(width=1))
         self.plot.addItem(self.wick_item)
 
