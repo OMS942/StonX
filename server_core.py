@@ -7,6 +7,7 @@ import protocol
 class ExchangeEngine:
     def __init__(self):
         self.lock = threading.Lock()
+        self.active_clients = {}
         self.running = True
         self.seq = 0
         self.current_price = {"StonX" : 1000.0}

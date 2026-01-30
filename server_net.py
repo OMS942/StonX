@@ -74,6 +74,9 @@ def client_handle(conn, addr):
                         conn.sendall(snapshot)
 
                         authenticated_user = login
+                        if login not in engine.active_clients:
+                            engine.active_clients[login] = set()
+                        engine.active_clients[login].add(conn)
 
                         logging.info(f"Logged in {login}, sent snapshot")
                     else:
@@ -92,7 +95,13 @@ def client_handle(conn, addr):
                     result, ticker, avg_price, stock_amount, balance = engine.process_order(authenticated_user, order_type, ticker.decode('ascii'), amount)
 
                     response = protocol.pack_order_resp(0 if result else 1, ticker, avg_price, stock_amount, balance)
-                    conn.sendall(response)
+
+                    for sock in engine.active_clients.get(authenticated_user, set()):
+                        try:
+                            sock.sendall(response)
+
+                        except Exception:
+                            continue
 
                 elif m_type == protocol.MSG_SNAPSHOT_REQ:
                     logging.info("Recived snapshot request")
@@ -108,6 +117,8 @@ def client_handle(conn, addr):
             logging.exception(f"Connection error via TCP with {addr}")
 
         finally:
+            if authenticated_user and conn in engine.active_clients.get(authenticated_user, set()):
+                engine.active_clients[authenticated_user].remove(conn)
             conn.close()
 
 def tcp_listen(sock):
