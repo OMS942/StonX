@@ -27,7 +27,6 @@ class ChartWidget(QWidget):
 
         main_layout = QVBoxLayout(self)
 
-        # ---------- GÓRA: wykres + ordery ----------
         top_layout = QHBoxLayout()
 
         self.plot = pg.PlotWidget()
@@ -38,20 +37,15 @@ class ChartWidget(QWidget):
 
         main_layout.addLayout(top_layout, 4)
 
-        # ---------- DÓŁ: pozycje ----------
         self.positions = PositionsWidget(client_state, client)
         main_layout.addWidget(self.positions, 1)
 
-        # ---------- Wykres świec ----------
         self.chart = CandlestickChart(self.plot, max_candles=10000)
         candle_signal.new_candle.connect(self.chart.add_candle)
         candle_signal.live_candle.connect(self.chart.update_live_candle)
         candle_signal.clear_chart.connect(self.chart.clear_chart)
 
-        # ---------- GUI → klient ----------
         self.orders.order_requested.connect(client.place_order)
-
-
 
 # =======================
 # OKNO GŁÓWNE
@@ -64,8 +58,7 @@ class MainWindow(QMainWindow):
         self.client = client
         self.client_state = client_state
 
-        # agregatory świec
-        self.one_sec = TickAggregator(20)
+        self.one_sec = TickAggregator(1)
         self.one_min = CandleAggregator(60)
         self.last_len_sec = 0
         self.last_len_min = 0
@@ -74,22 +67,17 @@ class MainWindow(QMainWindow):
         self.buffered_ticks = []
         self.last_seq = 0
 
-        # stack widoków
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
 
         self.login_widget = LoginWidget()
         self.chart_widget = ChartWidget(self.client, client_state)
 
-
         self.stack.addWidget(self.login_widget)
         self.stack.addWidget(self.chart_widget)
         self.stack.setCurrentWidget(self.login_widget)
 
-        # sygnały GUI
         self.login_widget.login_requested.connect(self.do_login)
-
-        # sygnały klienta
         self.client.signals.price_update.connect(self.handle_price)
         self.client.signals.login_result.connect(self.handle_login)
         self.client.signals.snapshot_req.connect(self.client.get_snapshot)
@@ -124,18 +112,14 @@ class MainWindow(QMainWindow):
             self.syncing = True
 
         self.last_seq = seq
-
         self.one_sec.on_tick(ts, price)
-        # emit bieżącej świeczki
+
         if self.one_sec.current:
-            candle_signal.live_candle.emit(self.one_sec.current)  # nowy sygnał dla live
+            candle_signal.live_candle.emit(self.one_sec.current)
 
-
-        # jeśli zamknięto świeczkę sekundową
         if len(self.one_sec.closed) != self.last_len_sec:
             closed_candle = self.one_sec.closed[-1]
             candle_signal.new_candle.emit(closed_candle)
-
 
             self.one_min.on_candle(closed_candle)
             self.last_len_sec = len(self.one_sec.closed)
@@ -147,7 +131,7 @@ class MainWindow(QMainWindow):
     def handle_snapshot(self, last_seq, history, _balance, _history_positions):
         self.last_seq = last_seq
         candle_signal.clear_chart.emit()
-        self.one_sec = TickAggregator(20)
+        self.one_sec = TickAggregator(1)
         self.last_len_sec = 0
 
         for ts, price in history:
@@ -165,18 +149,13 @@ class MainWindow(QMainWindow):
             if seq > self.last_seq:
                 self.handle_price(seq, ticker, price, ts)
 
-# =======================
-# STYLE
-# =======================
+# ---------- STYLE ----------
 
 def load_style(app):
     with open("style.qss", "r", encoding="utf-8") as f:
         app.setStyleSheet(f.read())
 
-
-# =======================
-# START APLIKACJI
-# =======================
+# ---------- START APLIKACJI ----------
 
 if __name__ == "__main__":
     client = StonXClient()

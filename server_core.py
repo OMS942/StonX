@@ -21,8 +21,8 @@ class ExchangeEngine:
         self.ticker = ["StonX"]
 
         self.accounts = {
-            "admin": {"nick": "TEST", "password": "admin", "balance": 1000000000000.0,
-                      "stocks": {"StonX": {"amount": 1000000000, "avg_price": self.current_price["StonX"]}}},
+            "admin": {"nick": "TEST", "password": "admin", "balance": 10000000.0,
+                      "stocks": {"StonX": {"amount": 100000, "avg_price": self.current_price["StonX"]}}},
             "oliwier": {"nick": "TEST", "password": "oliwier", "balance": 1000000.0,
                       "stocks": {"StonX": {"amount": 500, "avg_price": self.current_price["StonX"]}}},
             "kacper": {"nick": "TEST", "password": "kacper", "balance": 0.0,
@@ -99,94 +99,68 @@ class ExchangeEngine:
         return False
 
     def _update_regime(self):
-        """Symuluje zmianę nastrojów na rynku (Byk / Niedźwiedź / Nuda)"""
+        """Simulates sentiment changes"""
         self.regime_duration -= 1
 
-        # Jeśli cykl się skończył, losujemy nowy
         if self.regime_duration <= 0:
-            # Losujemy nowy stan: 60% nuda, 20% pompa, 20% zrzut
             rand = random.random()
             if rand < 0.5:
-                self.regime = 0  # Boczniak
+                self.regime = 0
                 self.target_trend = 0.0
-                self.regime_duration = random.randint(20, 100)  # Trwa długo
+                self.regime_duration = random.randint(20, 100)
             elif rand < 0.8:
-                self.regime = 1  # Bull market
-                self.target_trend = 0.0005  # Silny wzrost
+                self.regime = 1
+                self.target_trend = 0.0005
                 self.regime_duration = random.randint(10, 50)
             else:
-                self.regime = -1  # Bear market
-                self.target_trend = -0.0008  # Panika jest szybsza niż wzrosty
-                self.regime_duration = random.randint(5, 30)  # Panika trwa krótko ale intensywnie
+                self.regime = -1
+                self.target_trend = -0.0008
+                self.regime_duration = random.randint(5, 30)
 
     def next_price(self, current_price):
         dt = 1.0
 
-        # 1. Aktualizuj cykl rynkowy
         self._update_regime()
 
-        # 2. Wygładzanie trendu (Trend nie zmienia się skokowo, ma inercję)
-        # Dążymy do target_trend powoli (0.1 to współczynnik inercji)
-        self.current_trend += (self.target_trend - self.current_trend) * 0.1
+        self.current_trend += (self.target_trend - self.current_trend) * 0.01
 
-        # 3. Dynamiczna Zmienność (Volatility Clustering)
-        # Jeśli jest krach (regime -1), zmienność rośnie 3x
-        # Jeśli jest pompa (regime 1), zmienność rośnie 1.5x
-        # Jeśli boczniak, wracamy do bazy
         target_vol = self.base_volatility
         if self.regime == -1:
-            target_vol = self.base_volatility * 4.0  # Panika!
+            target_vol = self.base_volatility * 4.0
         elif self.regime == 1:
-            target_vol = self.base_volatility * 1.5  # Euforia
+            target_vol = self.base_volatility * 1.5
 
         self.current_volatility += (target_vol - self.current_volatility) * 0.2
 
-        # 4. Losowość (Szum) + Grube ogony (Black Swan)
-        # Używamy standardowego Gaussa, ale czasem dorzucamy "Jump"
         shock = random.gauss(0, 1)
 
-        # Szansa na "Black Swan" (nagły skok o 3 sigmy) - 1% szans
         if random.random() < 0.01:
             shock *= random.choice([+4, -6])
 
-        # 5. Matematyka GBM ze zmiennymi parametrami
-        # mu = current_trend
-        # sigma = current_volatility
         drift = (self.current_trend - 0.5 * self.current_volatility ** 2) * dt
         diffusion = self.current_volatility * math.sqrt(dt) * shock
 
-        # Oblicz nową cenę
         new_price = current_price * math.exp(drift + diffusion)
 
-        # Zabezpieczenie przed ujemną ceną (gdyby krypto spadło o 100%)
         return max(0.01, round(new_price, 5))
 
     def apply_price_impact(self, ticker, amount, side):
         price = self.current_price[ticker]
-        """
-                WPŁYW ZEWNĘTRZNY: Wywoływane, gdy gracz kupuje/sprzedaje.
-                side: 0 dla BUY, 1 dla SELL
-                """
-        # Obliczamy siłę wpływu (np. 10 000 jednostek to 100% impactu bazowego)
         impact_factor = (amount / 100.0)
 
-        if side == 1:  # SELL - Panika
-            # 1. Nagły skok trendu w dół (inicjuje pociągnięcie lawiny)
+        if side == 1:  # SELL
             self.current_trend -= (impact_factor * 0.01)
-            # 2. Skok zmienności (strach)
             self.current_volatility += (impact_factor * 0.05)
-            # 3. Natychmiastowe obniżenie ceny (slippage)
             price *= (1.0 - (impact_factor * 0.005))
-            # 4. Jeśli sprzedaż była duża, wymuś przejście w tryb bessy
-            if impact_factor > 0.1:
+            if impact_factor > 0.5:
                 self.regime = -1
                 self.regime_duration = max(self.regime_duration, 10)
 
-        elif side == 0:  # BUY - FOMO
+        elif side == 0:  # BUY
             self.current_trend += (impact_factor * 0.005)
             self.current_volatility += (impact_factor * 0.02)
             price *= (1.0 + (impact_factor * 0.003))
-            if impact_factor > 0.1:
+            if impact_factor > 0.5:
                 self.regime = 1
                 self.regime_duration = max(self.regime_duration, 10)
 

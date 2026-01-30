@@ -21,6 +21,7 @@ logging.basicConfig(
 
 class StonXClient():
     def __init__(self):
+        self.signals = ClientSignals()
         self.is_connected = False
         self.is_logged_in = False
         self.server_found = False
@@ -38,8 +39,6 @@ class StonXClient():
         self.sock_UDP.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
 
         self.sock_TCP = None
-
-        self.signals = ClientSignals()
 
     def start_discovery_loop(self):
         t = threading.Thread(target=self.discovery_loop, daemon=True)

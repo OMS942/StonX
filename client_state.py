@@ -11,11 +11,9 @@ class ClientState(QObject):
         self.balance = 0.0
         self.orders_history = []
 
-    # --- Metody aktualizujące stan ---
     def handle_snapshot(self, _last_seq, _history, balance, history_positions):
         self.balance = balance
         self.portfolio = {}
-        # Zakładamy, że history_positions to lista lub słownik z serwera
         for ticker, data in history_positions.items():
             if data["amount"] == 0:
                 continue
