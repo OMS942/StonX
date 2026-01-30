@@ -149,7 +149,7 @@ class ExchangeEngine:
         impact_factor = (amount / 100.0)
 
         if side == 1:  # SELL
-            self.current_trend -= (impact_factor * 0.01)
+            self.current_trend -= (impact_factor * 0.1)
             self.current_volatility += (impact_factor * 0.05)
             price *= (1.0 - (impact_factor * 0.005))
             if impact_factor > 0.5:
