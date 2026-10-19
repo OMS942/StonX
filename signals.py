@@ -1,13 +1,19 @@
-from PySide6.QtCore import QObject, Signal
+class _Signal:
+    def __init__(self):
+        self._slots = []
 
-class ClientSignals(QObject):
-    price_update = Signal(int, bytes, float, float)
-    login_result = Signal(bool, str)
-    snapshot = Signal(int, object, float, object)
-    order_result = Signal(int, str, float, float, float)
-    snapshot_req = Signal()
+    def connect(self, fn):
+        self._slots.append(fn)
 
-class CandleSignals(QObject):
-    new_candle = Signal(object)
-    live_candle = Signal(object)
-    clear_chart = Signal()
+    def emit(self, *args):
+        for fn in self._slots:
+            fn(*args)
+
+
+class ClientSignals:
+    def __init__(self):
+        self.price_update = _Signal()
+        self.login_result = _Signal()
+        self.snapshot_req = _Signal()
+        self.snapshot = _Signal()
+        self.order_result = _Signal()

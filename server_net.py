@@ -1,10 +1,20 @@
-import protocol
+#!/usr/bin/env python3
+
+import csv
+import json
+import logging
+import os
+import signal
 import socket
+import struct
 import threading
 import time
-import struct
-import logging
+import queue
+from pathlib import Path
+
+import protocol
 from server_core import ExchangeEngine
+
 
 HOST = ''
 PORT_UDP = 5000
@@ -12,167 +22,750 @@ PORT_TCP = 5001
 MCAST_GRP = '239.255.0.1'
 TTL = 1
 
+
+# ============================================================
+# KATALOG WYNIKÓW TESTU
+# ============================================================
+
+RUN_DIR = Path(os.environ.get('STONX_RUN_DIR', '.')).resolve()
+RUN_DIR.mkdir(parents=True, exist_ok=True)
+
+SERVER_EVENTS_FILE = RUN_DIR / 'server_events.csv'
+SERVER_STATS_FILE = RUN_DIR / 'server_stats.json'
+
+
+# ============================================================
+# LOGOWANIE
+# ============================================================
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(message)s',
-    handlers=[
-        logging.FileHandler("server.log"),
-        logging.StreamHandler()
-    ]
+    handlers=[logging.StreamHandler()],
 )
 
+log = logging.getLogger('stonx.server')
+
+
+# ============================================================
+# ENGINE
+# ============================================================
+
 engine = ExchangeEngine()
+
+
+# ============================================================
+# METRYKI SERWERA
+# ============================================================
+
+metrics_lock = threading.Lock()
+events_lock = threading.Lock()
+
+server_metrics = {
+    'messages_received': 0,
+    'messages_sent': 0,
+    'app_rx_bytes': 0,
+    'app_tx_bytes': 0,
+    'udp_messages_received': 0,
+    'udp_messages_sent': 0,
+    'udp_feed_messages_sent': 0,
+    'udp_feed_bytes_sent': 0,
+    'tcp_messages_received': 0,
+    'tcp_messages_sent': 0,
+    'price_updates_sent': 0,
+    'tcp_connections_accepted': 0,
+}
+
+message_stats = {}
+
+EVENT_FIELDS = [
+    'timestamp_wall',
+    'timestamp_mono_ns',
+    'direction',
+    'transport',
+    'message_type',
+    'sequence',
+    'bytes',
+    'peer',
+    'user',
+    'processing_ms',
+]
+
+server_events_file = None
+server_events_writer = None
+
+
+# ============================================================
+# EVENT LOG
+# ============================================================
+
+event_queue = queue.Queue(maxsize=500_000)
+
+MSG_NAMES = {
+    value: name[4:].lower()
+    for name, value in vars(protocol).items()
+    if name.startswith('MSG_')
+}
+
+def message_name(msg_type):
+    return MSG_NAMES.get(msg_type, f'unknown_{msg_type}')
+
+
+def init_event_log():
+    global server_events_file, server_events_writer
+
+    server_events_file = open(
+        SERVER_EVENTS_FILE,
+        'w',
+        newline='',
+        encoding='utf-8',
+    )
+
+    server_events_writer = csv.DictWriter(
+        server_events_file,
+        fieldnames=EVENT_FIELDS,
+        delimiter=";",
+    )
+
+    server_events_writer.writeheader()
+    server_events_file.flush()
+
+def record_event(*, direction, transport, msg_type, size, peer='', user='', sequence='', processing_ms=''):
+    # Wątek TCP robi TYLKO to (zajmuje < 1 microsecond):
+    try:
+        event_queue.put_nowait((
+            time.time(),
+            time.monotonic_ns(),
+            direction,
+            transport,
+            msg_type,
+            size,
+            peer,
+            user,
+            sequence,
+            processing_ms
+        ))
+    except queue.Full:
+        pass
+
+
+import queue
+
+# Kolejka na zdarzenia w RAM (bardzo szybka i thread-safe w Pythonie)
+event_queue = queue.Queue(maxsize=500_000)
+
+
+def record_event(*, direction, transport, msg_type, size, peer='', user='', sequence='', processing_ms=''):
+    # Wątek TCP robi TYLKO to (zajmuje < 1 microsecond):
+    try:
+        event_queue.put_nowait((
+            time.time(),
+            time.monotonic_ns(),
+            direction,
+            transport,
+            msg_type,
+            size,
+            peer,
+            user,
+            sequence,
+            processing_ms
+        ))
+    except queue.Full:
+        pass  # Zabezpieczenie przed przepełnieniem RAMu
+
+
+def logger_worker_thread():
+    """Osobny wątek w tle, który zdejmuje zdarzenia z kolejki i zapisuje do CSV"""
+    while engine.running or not event_queue.empty():
+        try:
+            # Pobieramy zdarzenie z kolejki (czekamy max 0.1s)
+            item = event_queue.get(timeout=0.1)
+        except queue.Empty:
+            continue
+
+        (ts_wall, ts_mono, direction, transport, msg_type,
+         size, peer, user, sequence, processing_ms) = item
+
+        msg_name = MSG_NAMES.get(msg_type, f'unknown_{msg_type}')
+
+        row = {
+            'timestamp_wall': ts_wall,
+            'timestamp_mono_ns': ts_mono,
+            'direction': direction,
+            'transport': transport,
+            'message_type': msg_name,
+            'sequence': '' if sequence is None else sequence,
+            'bytes': int(size or 0),
+            'peer': peer,
+            'user': user,
+            'processing_ms': processing_ms,
+        }
+
+        # Zapisujemy do CSV bez spowalniania wątków TCP!
+        server_events_writer.writerow(row)
+
+        if direction == 'RX':
+            server_metrics['messages_received'] += 1
+            server_metrics['app_rx_bytes'] += int(size or 0)
+        else:
+            server_metrics['messages_sent'] += 1
+            server_metrics['app_tx_bytes'] += int(size or 0)
+
+        if transport == 'UDP':
+            if direction == 'RX':
+                server_metrics['udp_messages_received'] += 1
+            else:
+                server_metrics['udp_messages_sent'] += 1
+        elif transport == 'TCP':
+            if direction == 'RX':
+                server_metrics['tcp_messages_received'] += 1
+            else:
+                server_metrics['tcp_messages_sent'] += 1
+
+        key = (transport, direction, msg_name)
+        stat = message_stats.setdefault(
+            key,
+            {
+                'count': 0,
+                'bytes_total': 0,
+                'bytes_min': None,
+                'bytes_max': None,
+            },
+        )
+
+        size = int(size or 0)
+        stat['count'] += 1
+        stat['bytes_total'] += size
+
+        if stat['bytes_min'] is None or size < stat['bytes_min']:
+            stat['bytes_min'] = size
+
+        if stat['bytes_max'] is None or size > stat['bytes_max']:
+            stat['bytes_max'] = size
+
+        event_queue.task_done()
+
+
+
+def save_stats():
+    with metrics_lock:
+        data = dict(server_metrics)
+        data['message_stats'] = {}
+
+        for key, stat in message_stats.items():
+            transport, direction, msg_name = key
+            name = f'{transport}_{direction}_{msg_name}'
+            count = stat['count']
+
+            data['message_stats'][name] = {
+                'count': count,
+                'bytes_total': stat['bytes_total'],
+                'bytes_min': stat['bytes_min'],
+                'bytes_max': stat['bytes_max'],
+                'bytes_mean': (
+                    stat['bytes_total'] / count
+                    if count else None
+                ),
+            }
+
+    with open(SERVER_STATS_FILE, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
+
+
+def close_event_log():
+    global server_events_file, server_events_writer
+
+    with events_lock:
+        if server_events_file is not None:
+            server_events_file.flush()
+            server_events_file.close()
+            server_events_file = None
+            server_events_writer = None
+
+
+# ============================================================
+# TCP HELPERS
+# ============================================================
+
+
+def send_tcp(conn, data, *, msg_type, peer='', user='', sequence='', processing_ms=''):
+    try:
+        record_event(
+            direction='TX',
+            transport='TCP',
+            msg_type=msg_type,
+            size=len(data),
+            peer=peer,
+            user=user,
+            sequence=sequence,
+            processing_ms=processing_ms,
+        )
+        conn.sendall(data)
+        return True
+
+    except (ConnectionResetError, BrokenPipeError, OSError):
+        return False
+
+
+
+
+def recv_tcp(conn):
+    header = protocol.recv_exact(conn, 5)
+    if not header:
+        return None, None, 0
+
+    m_type, m_len = protocol.unpack_header(header)
+    payload = protocol.recv_exact(conn, m_len)
+
+    if payload is None:
+        return None, None, 0
+
+    return m_type, payload, len(header) + len(payload)
+
+
+# ============================================================
+# UDP DISCOVERY
+# ============================================================
+
 
 def udp_listen(sock):
     while engine.running:
         try:
             data, addr = sock.recvfrom(4096)
-            header = data[:5]
-            m_type, m_len = protocol.unpack_header(header)
+
+            if len(data) < 5:
+                continue
+
+            m_type, m_len = protocol.unpack_header(data[:5])
+
+            if m_len < 0 or 5 + m_len > len(data):
+                continue
+
+            record_event(
+                direction='RX',
+                transport='UDP',
+                msg_type=m_type,
+                size=len(data),
+                peer=f'{addr[0]}:{addr[1]}',
+            )
 
             if m_type == protocol.MSG_DISCOVERY_REQ:
                 response = protocol.pack_discovery_resp(PORT_TCP)
-                sock.sendto(response, (MCAST_GRP, PORT_UDP))
+                sock.sendto(response, addr)
+
+                record_event(
+                    direction='TX',
+                    transport='UDP',
+                    msg_type=protocol.MSG_DISCOVERY_RESP,
+                    size=len(response),
+                    peer=f'{addr[0]}:{addr[1]}',
+                )
+
         except socket.timeout:
             continue
+        except OSError:
+            if engine.running:
+                log.exception('UDP Listen Error')
         except Exception:
             if engine.running:
-                logging.exception(f"UDP Listen Error")
+                log.exception('UDP Listen Error')
+
+
+# ============================================================
+# UDP FEED
+# ============================================================
+
 
 def udp_send(sock):
     while engine.running:
         try:
-            message = protocol.pack_price_update(*engine.update_price())
+            started = time.monotonic_ns()
+
+            seq, ticker, price, ts = engine.update_price()
+            message = protocol.pack_price_update(
+                seq,
+                ticker,
+                price,
+                ts,
+            )
+
             sock.sendto(message, (MCAST_GRP, PORT_UDP))
-            time.sleep(0.25)            
+
+            processing_ms = (
+                time.monotonic_ns() - started
+            ) / 1_000_000.0
+
+            record_event(
+                direction='TX',
+                transport='UDP',
+                msg_type=protocol.MSG_PRICE_UPDATE,
+                size=len(message),
+                peer=f'{MCAST_GRP}:{PORT_UDP}',
+                sequence=seq,
+                processing_ms=processing_ms,
+            )
+
+            with metrics_lock:
+                server_metrics['udp_feed_messages_sent'] += 1
+                server_metrics['udp_feed_bytes_sent'] += len(message)
+                server_metrics['price_updates_sent'] += 1
+
+            time.sleep(0.25)
+
         except Exception:
             if engine.running:
+                log.exception('UDP Send Error')
                 time.sleep(0.25)
-                logging.exception(f"UDP Send Error")
+
+
+# ============================================================
+# OBSŁUGA KLIENTA TCP
+# ============================================================
+
 
 def client_handle(conn, addr):
-        logging.info(f"Client connected via TCP: {addr}")
-        authenticated_user = None
+    peer = f'{addr[0]}:{addr[1]}'
+    authenticated_user = None
+
+    log.info(f'Client connected via TCP: {peer}')
+
+    try:
+        while engine.running:
+            m_type, payload, message_size = recv_tcp(conn)
+
+            started = time.monotonic_ns()
+
+            if m_type is None:
+                break
+
+            record_event(
+                direction='RX',
+                transport='TCP',
+                msg_type=m_type,
+                size=message_size,
+                peer=peer,
+                user=authenticated_user or '',
+            )
+
+            if m_type == protocol.MSG_LOGIN_REQ:
+                login, password = protocol.unpack_login_req(payload)
+
+                if engine.authenticate(login, password):
+                    response = protocol.pack_response(0, 0)
+
+                    send_tcp(
+                        conn,
+                        response,
+                        msg_type=protocol.MSG_RESPONSE,
+                        peer=peer,
+                        user=login,
+                    )
+
+                    snapshot = protocol.pack_snapshot(
+                        *engine.get_snapshot(login)
+                    )
+
+                    send_tcp(
+                        conn,
+                        snapshot,
+                        msg_type=protocol.MSG_SNAPSHOT,
+                        peer=peer,
+                        user=login,
+                    )
+
+                    authenticated_user = login
+
+                    if login not in engine.active_clients:
+                        engine.active_clients[login] = set()
+                    engine.active_clients[login].add(conn)
+
+                    log.info(f'Logged in {login}, sent snapshot')
+
+                else:
+                    response = protocol.pack_response(1, 1)
+
+                    send_tcp(
+                        conn,
+                        response,
+                        msg_type=protocol.MSG_RESPONSE,
+                        peer=peer,
+                    )
+
+                    log.info(f'Login Failed: {login}')
+
+            elif m_type == protocol.MSG_ORDER_REQ:
+                if authenticated_user is None:
+                    response = protocol.pack_response(1, 403)
+
+                    send_tcp(
+                        conn,
+                        response,
+                        msg_type=protocol.MSG_RESPONSE,
+                        peer=peer,
+                    )
+                    continue
+
+                order_type, ticker, amount = protocol.unpack_order_req(payload)
+
+                (
+                    result,
+                    ticker_text,
+                    avg_price,
+                    stock_amount,
+                    balance,
+                ) = engine.process_order(
+                    authenticated_user,
+                    order_type,
+                    ticker.decode('ascii'),
+                    amount,
+                )
+
+                response = protocol.pack_order_resp(
+                    0 if result else 1,
+                    ticker_text,
+                    avg_price,
+                    stock_amount,
+                    balance,
+                )
+
+                processing_ms = (
+                    time.monotonic_ns() - started
+                ) / 1_000_000.0
+
+                try:
+                    send_tcp(
+                        conn,
+                        response,
+                        msg_type=protocol.MSG_ORDER_RESP,
+                        peer=peer,
+                        user=authenticated_user,
+                        processing_ms=processing_ms,
+                    )
+                except (ConnectionResetError, BrokenPipeError, OSError):
+                    log.info("Klient rozłączony niespodziewanie.")
+                    break  # Zamknij pętlę klienta
+                except Exception:
+                    log.exception("Inny, nieoczekiwany błąd serwera")
+
+
+            elif m_type == protocol.MSG_SNAPSHOT_REQ:
+                if authenticated_user is None:
+                    response = protocol.pack_response(1, 403)
+
+                    send_tcp(
+                        conn,
+                        response,
+                        msg_type=protocol.MSG_RESPONSE,
+                        peer=peer,
+                    )
+                    continue
+
+                snapshot = protocol.pack_snapshot(
+                    *engine.get_snapshot(authenticated_user)
+                )
+
+                processing_ms = (
+                    time.monotonic_ns() - started
+                ) / 1_000_000.0
+
+                send_tcp(
+                    conn,
+                    snapshot,
+                    msg_type=protocol.MSG_SNAPSHOT,
+                    peer=peer,
+                    user=authenticated_user,
+                    processing_ms=processing_ms,
+                )
+
+    except Exception:
+        if engine.running:
+            log.exception(
+                f'Connection error via TCP with {peer}'
+            )
+
+    finally:
+        if (
+            authenticated_user
+            and conn in engine.active_clients.get(authenticated_user, set())
+        ):
+            engine.active_clients[authenticated_user].remove(conn)
+
         try:
-             while engine.running:
-                header = protocol.recv_exact(conn, 5)
-                if not header:
-                    break
-
-                m_type, m_len = protocol.unpack_header(header)
-                payload = protocol.recv_exact(conn, m_len)
-                if not payload:
-                    break
-
-                if m_type == protocol.MSG_LOGIN_REQ:
-                    login, password = protocol.unpack_login_req(payload)
-                    if engine.authenticate(login, password):
-                        response = protocol.pack_response(0, 0)
-                        conn.sendall(response)
-
-                        snapshot = protocol.pack_snapshot(*engine.get_snapshot(login))
-                        conn.sendall(snapshot)
-
-                        authenticated_user = login
-                        if login not in engine.active_clients:
-                            engine.active_clients[login] = set()
-                        engine.active_clients[login].add(conn)
-
-                        logging.info(f"Logged in {login}, sent snapshot")
-                    else:
-                        response = protocol.pack_response(1, 1)
-                        conn.sendall(response)
-                        logging.info(f"Login Failed: {login}")
-
-                elif m_type == protocol.MSG_ORDER_REQ:
-                    logging.info("Recived order request")
-                    if authenticated_user is None:
-                        response = protocol.pack_response(1, 403)
-                        conn.sendall(response)
-                        continue
-
-                    order_type, ticker, amount = protocol.unpack_order_req(payload)
-                    result, ticker, avg_price, stock_amount, balance = engine.process_order(authenticated_user, order_type, ticker.decode('ascii'), amount)
-
-                    response = protocol.pack_order_resp(0 if result else 1, ticker, avg_price, stock_amount, balance)
-
-                    for sock in engine.active_clients.get(authenticated_user, set()):
-                        try:
-                            sock.sendall(response)
-
-                        except Exception:
-                            continue
-
-                elif m_type == protocol.MSG_SNAPSHOT_REQ:
-                    logging.info("Recived snapshot request")
-                    if authenticated_user is None:
-                        response = protocol.pack_response(1, 403)
-                        conn.sendall(response)
-                        continue
-
-                    snapshot = protocol.pack_snapshot(*engine.get_snapshot(authenticated_user))
-                    conn.sendall(snapshot)
-
-        except Exception:
-            logging.exception(f"Connection error via TCP with {addr}")
-
-        finally:
-            if authenticated_user and conn in engine.active_clients.get(authenticated_user, set()):
-                engine.active_clients[authenticated_user].remove(conn)
             conn.close()
+        except Exception:
+            pass
+
+        log.info(f'Client disconnected: {peer}')
+
+
+# ============================================================
+# TCP LISTENER
+# ============================================================
+
 
 def tcp_listen(sock):
     while engine.running:
         try:
             sock.settimeout(1.0)
             conn, addr = sock.accept()
-            sock.settimeout(None)
-            thread = threading.Thread(target=client_handle, args=(conn, addr), daemon=True)
-            thread.start()
+            conn.settimeout(None)
+
+            with metrics_lock:
+                server_metrics['tcp_connections_accepted'] += 1
+
+            threading.Thread(
+                target=client_handle,
+                args=(conn, addr),
+                daemon=True,
+            ).start()
+
         except socket.timeout:
             continue
+        except OSError:
+            if engine.running:
+                log.exception('TCP Accept Error')
         except Exception:
             if engine.running:
-                logging.exception(f"TCP Accept Error")
+                log.exception('TCP Accept Error')
 
-def main():
-    sock_udp_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock_udp_rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock_udp_rx.bind(('', PORT_UDP))
 
-    group = socket.inet_aton(MCAST_GRP)
-    mreq = struct.pack('4sl', group, socket.INADDR_ANY)
-    sock_udp_rx.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-    sock_udp_rx.settimeout(1)
+# ============================================================
+# ZAMYKANIE
+# ============================================================
 
-    sock_udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock_udp_tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, struct.pack('b', TTL))
-    sock_udp_tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton('0.0.0.0'))
-    sock_udp_tx.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
 
-    sock_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock_tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock_tcp.bind(('0.0.0.0', PORT_TCP))
-    sock_tcp.listen()
-
-    udp_listen_thread = threading.Thread(target=udp_listen, args=(sock_udp_rx,), daemon=True)
-    udp_sending_thread = threading.Thread(target=udp_send, args=(sock_udp_tx,), daemon=True)
-    tcp_listen_thread = threading.Thread(target=tcp_listen, args=(sock_tcp,), daemon=True)
-
-    udp_listen_thread.start()
-    udp_sending_thread.start()
-    tcp_listen_thread.start()
-
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
+def stop_server(signum=None, frame=None):
+    if engine.running:
+        log.info('Stopping server...')
         engine.running = False
 
-    sock_tcp.close()
-    sock_udp_rx.close()
-    sock_udp_tx.close()
+
+# ============================================================
+# MAIN
+# ============================================================
+
+
+def main():
+    init_event_log()
+
+    signal.signal(signal.SIGTERM, stop_server)
+    signal.signal(signal.SIGINT, stop_server)
+
+    sock_udp_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock_udp_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock_tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+
+    try:
+        # --------------------------------------------------------
+        # UDP RX
+        # --------------------------------------------------------
+
+        sock_udp_rx.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_REUSEADDR,
+            1,
+        )
+        sock_udp_rx.bind(('', PORT_UDP))
+
+        group = socket.inet_aton(MCAST_GRP)
+        mreq = struct.pack('4sl', group, socket.INADDR_ANY)
+        sock_udp_rx.setsockopt(
+            socket.IPPROTO_IP,
+            socket.IP_ADD_MEMBERSHIP,
+            mreq,
+        )
+        sock_udp_rx.settimeout(1.0)
+
+        # --------------------------------------------------------
+        # UDP TX
+        # --------------------------------------------------------
+
+        sock_udp_tx.setsockopt(
+            socket.IPPROTO_IP,
+            socket.IP_MULTICAST_TTL,
+            struct.pack('b', TTL),
+        )
+        sock_udp_tx.setsockopt(
+            socket.IPPROTO_IP,
+            socket.IP_MULTICAST_IF,
+            socket.inet_aton('0.0.0.0'),
+        )
+        sock_udp_tx.setsockopt(
+            socket.IPPROTO_IP,
+            socket.IP_MULTICAST_LOOP,
+            1,
+        )
+
+        # --------------------------------------------------------
+        # TCP
+        # --------------------------------------------------------
+
+        sock_tcp.setsockopt(
+            socket.SOL_SOCKET,
+            socket.SO_REUSEADDR,
+            1,
+        )
+        sock_tcp.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock_tcp.bind(('0.0.0.0', PORT_TCP))
+        sock_tcp.listen()
+
+        # --------------------------------------------------------
+        # THREADS
+        # --------------------------------------------------------
+
+        threads = [
+            threading.Thread(
+                target=udp_listen,
+                args=(sock_udp_rx,),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=udp_send,
+                args=(sock_udp_tx,),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=tcp_listen,
+                args=(sock_tcp,),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=logger_worker_thread,
+                daemon=True),
+        ]
+
+        for thread in threads:
+            thread.start()
+
+        log.info(
+            'Server started: UDP %d, TCP %d',
+            PORT_UDP,
+            PORT_TCP,
+        )
+        log.info('Server metrics: %s', SERVER_EVENTS_FILE)
+
+        while engine.running:
+            time.sleep(0.2)
+
+    finally:
+        engine.running = False
+
+        for sock in (sock_tcp, sock_udp_rx, sock_udp_tx):
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+        # Wątki są daemonami; po zamknięciu socketów powinny wyjść.
+        time.sleep(0.1)
+
+        try:
+            save_stats()
+        finally:
+            close_event_log()
+
+        log.info('Server stopped.')
+
 
 if __name__ == '__main__':
     main()
-

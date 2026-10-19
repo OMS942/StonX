@@ -4,23 +4,37 @@ import time
 import protocol
 import struct
 import logging
+import csv
+import sys
+
+from pathlib import Path
+from collections import deque
+
 from signals import ClientSignals
 
-MCAST_GRP = '239.255.0.1'
+MCAST_GRP = "239.255.0.1"
 PORT = 5000
 
-# --- Logging ---
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s [%(levelname)s] %(message)s',
-    handlers=[
-        logging.FileHandler("server.log"),
-        logging.StreamHandler()
-    ]
-)
 
-class StonXClient():
-    def __init__(self):
+def create_logger(name):
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+        )
+        logger.addHandler(handler)
+    return logger
+
+
+class StonXClient:
+    def __init__(self, client_id="unknown", metrics_file=None, request_timeout=5.0):
+        self.client_id = client_id
+        self.request_timeout = request_timeout
+        self.log = create_logger(f"StonXClient.{client_id}")
+
         self.signals = ClientSignals()
         self.is_connected = False
         self.is_logged_in = False
@@ -29,135 +43,459 @@ class StonXClient():
         self.tcp_port = None
         self.tcp_ip = None
 
+        # 1. Gniazdo wysyłające DISCOVERY (Port losowy)
+        # Nie bindujemy go do PORT (5000)! System sam przypisze wolny port ephemeral (np. 43123).
         self.sock_UDP_disc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock_UDP_disc.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock_UDP_disc.bind(('', PORT))
-        self.sock_UDP_disc.settimeout(3)
+        self.sock_UDP_disc.settimeout(0.5)
 
-        group = socket.inet_aton(MCAST_GRP)
-        mreq = struct.pack('4sL', group, socket.INADDR_ANY)
-        self.sock_UDP_disc.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-
+        # 2. Gniazdo odbierające PRICE_UPDATE oraz DISCOVERY_RESP (Port 5000)
         self.sock_UDP_feed = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock_UDP_feed.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock_UDP_feed.bind(('', PORT))
-        self.sock_UDP_feed.settimeout(3)
+        self.sock_UDP_feed.bind(("", PORT))  # Tutaj bindowanie do 5000 jest potrzebne dla Feedu!
+        self.sock_UDP_feed.settimeout(0.1)
+
+        group = socket.inet_aton(MCAST_GRP)
+        mreq = struct.pack("4sL", group, socket.INADDR_ANY)
         self.sock_UDP_feed.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
 
         self.sock_TCP = None
         self.tcp_send_lock = threading.Lock()
 
+        self.next_order_id = 1
+        self.next_snapshot_id = 1
+        self.pending_orders = deque()
+        self.pending_snapshots = deque()
+        self.pending_login = None
+        self.last_discovery_send_ns = None
+        self.pending_lock = threading.Lock()
+
+        self.metrics_file = None
+        self.metrics_writer = None
+        self.metrics_lock = threading.Lock()
+
+        self.metrics_data = []
+
+        if metrics_file:
+            metrics_path = Path(metrics_file)
+            metrics_path.parent.mkdir(parents=True, exist_ok=True)
+            self.metrics_file = open(
+                metrics_path, "w", newline="", encoding="utf-8"
+            )
+            self.metrics_writer = csv.writer(self.metrics_file, delimiter=";")
+            self.metrics_writer.writerow([
+                "timestamp_wall",
+                "timestamp_mono_ns",
+                "client_id",
+                "event",
+                "message_type",
+                "request_id",
+                "sequence",
+                "bytes",
+                "rtt_ms",
+                "lost_packets",
+                "detail",
+            ])
+            self.metrics_file.flush()
+
+        self.timeout_thread = threading.Thread(
+            target=self.timeout_loop, daemon=True
+        )
+        self.timeout_thread.start()
+
+    def record_metric(self, event, message_type="", request_id="", sequence="", bytes_count="", rtt_ms="",
+                      lost_packets="", detail=""):
+        if not self.metrics_file:
+            return
+        # Bez blokad i zapisu na dysk w trakcie testu!
+        self.metrics_data.append((
+            time.time(), time.monotonic_ns(), self.client_id,
+            event, message_type, request_id, sequence, bytes_count, rtt_ms, lost_packets, detail
+        ))
+
     def start_discovery_loop(self):
-        t = threading.Thread(target=self.discovery_loop, daemon=True)
-        t.start()
+        threading.Thread(
+            target=self.discovery_loop, daemon=True
+        ).start()
 
     def discovery_loop(self):
+        message = protocol.pack_discovery_req()
+
         while self.running and not self.server_found:
             try:
-                logging.info("Sending DISCOVERY...")
-                message = protocol.pack_discovery_req()
+                # 1. Wysyłamy prośbę z gniazda disc
+                send_time = time.monotonic_ns()
                 self.sock_UDP_disc.sendto(message, (MCAST_GRP, PORT))
-            except Exception:
-                logging.exception("Discovery error")
+                self.record_metric("send", "discovery_req", bytes_count=len(message))
+                self.log.info("Sending DISCOVERY...")
 
-            time.sleep(2)
+                # 2. Czekamy na odpowiedź bezpośrednio na tym samym gnieździe!
+                data, addr = self.sock_UDP_disc.recvfrom(4096)
+                recv_time = time.monotonic_ns()
+
+                if len(data) >= 5:
+                    m_type, m_len = protocol.unpack_header(data[:5])
+                    payload = data[5:5 + m_len]
+
+                    if m_type == protocol.MSG_DISCOVERY_RESP:
+                        rtt_ms = (recv_time - send_time) / 1_000_000
+                        m_tcp_port = protocol.unpack_discovery_resp(payload)
+
+                        self.tcp_port = m_tcp_port[0]
+                        self.tcp_ip = addr[0]
+                        self.server_found = True
+
+                        self.record_metric(
+                            "receive", "discovery_resp",
+                            bytes_count=len(data), rtt_ms=rtt_ms,
+                            detail=f"{addr[0]}:{self.tcp_port}"
+                        )
+                        self.log.info(f"Found StonX server at: {addr} (RTT: {rtt_ms:.2f} ms)")
+                        break
+
+            except socket.timeout:
+                # Brak odpowiedzi w ciągu 0.5s - próba w następnym obiegu pętli
+                pass
+            except Exception:
+                if self.running:
+                    self.log.exception("Discovery error")
+
+            time.sleep(1)
 
     def start_listen_udp(self):
-        t = threading.Thread(target=self.udp_loop, daemon=True)
-        t.start()
+        threading.Thread(
+            target=self.udp_loop, daemon=True
+        ).start()
 
     def udp_loop(self):
         while self.running:
             try:
-                data, addr = self.sock_UDP_feed.recvfrom(1024)
+                data, addr = self.sock_UDP_feed.recvfrom(65535)
+                if len(data) < 5:
+                    self.record_metric(
+                        "invalid_packet", "udp",
+                        bytes_count=len(data), detail="packet_too_short"
+                    )
+                    continue
+
                 m_type, m_len = protocol.unpack_header(data[:5])
                 payload = data[5:5 + m_len]
 
-                if m_type == protocol.MSG_DISCOVERY_RESP:
-                    m_tcp_port = protocol.unpack_discovery_resp(payload)
-                    self.tcp_port = m_tcp_port[0]
-                    self.tcp_ip = addr[0]
-                    self.server_found = True
-                    logging.info(f"Found StonX server at: {addr}")
+                if m_type == protocol.MSG_PRICE_UPDATE:
+                    seq, ticker, price, ts = protocol.unpack_price_update(payload)
 
-                elif m_type == protocol.MSG_PRICE_UPDATE:
-                    if self.is_logged_in:
-                        seq, ticker, price, ts = protocol.unpack_price_update(payload)
-                        self.signals.price_update.emit(seq, ticker.decode('ascii'), price, ts)
+                    self.record_metric(
+                        "receive", "price_update",
+                        sequence=seq,
+                        bytes_count=len(data),
+                    )
+                    self.signals.price_update.emit(
+                        seq, ticker.decode("ascii"), price, ts
+                    )
 
+            except socket.timeout:
+                continue
             except Exception:
-                logging.exception("UDP error")
+                if self.running:
+                    self.log.exception("UDP error")
 
     def connect_and_login(self, ip, port, login, password):
         try:
+            connect_start = time.monotonic_ns()
             self.sock_TCP = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock_TCP.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.sock_TCP.connect((ip, port))
+            connect_ms = (
+                time.monotonic_ns() - connect_start
+            ) / 1_000_000
+
+            self.is_connected = True
+            self.record_metric(
+                "connect", "tcp", rtt_ms=connect_ms,
+                detail=f"{ip}:{port}"
+            )
 
             message = protocol.pack_login_req(login, password)
+            send_time = time.monotonic_ns()
 
+            with self.pending_lock:
+                self.pending_login = send_time
             with self.tcp_send_lock:
                 self.sock_TCP.sendall(message)
 
-            t = threading.Thread(target=self.tcp_loop, daemon=True)
-            t.start()
+            self.record_metric(
+                "send", "login_req", bytes_count=len(message)
+            )
+            self.log.info("TCP connected, login request sent")
+
+            threading.Thread(
+                target=self.tcp_loop, daemon=True
+            ).start()
 
         except Exception:
-            logging.exception(f"Connection error")
+            self.is_connected = False
+            self.log.exception("Connection error")
+            self.record_metric("connection_error", "tcp")
 
     def place_order(self, order_type, ticker, amount):
-        #order_type: BUY =  0, SELL = 1
         try:
             message = protocol.pack_order_req(order_type, ticker, amount)
+            request_id = self.next_order_id
+            self.next_order_id += 1
+            send_time = time.monotonic_ns()
+
+            with self.pending_lock:
+                self.pending_orders.append({
+                    "id": request_id,
+                    "ts_ns": send_time,
+                    "timed_out": False,
+                })
 
             with self.tcp_send_lock:
                 self.sock_TCP.sendall(message)
-            logging.info("Order placed via TCP")
+
+            self.record_metric(
+                "send", "order_req", request_id=request_id,
+                bytes_count=len(message),
+                detail=f"side={order_type};ticker={ticker};amount={amount}"
+            )
 
         except Exception:
-            logging.exception(f"Failed to place order")
+            self.log.exception("Failed to place order")
+            self.record_metric("send_error", "order_req")
 
     def get_snapshot(self):
         try:
             message = protocol.pack_snapshot_req()
+            request_id = self.next_snapshot_id
+            self.next_snapshot_id += 1
+            send_time = time.monotonic_ns()
+
+            with self.pending_lock:
+                self.pending_snapshots.append({
+                    "id": request_id,
+                    "ts_ns": send_time,
+                    "timed_out": False,
+                })
 
             with self.tcp_send_lock:
                 self.sock_TCP.sendall(message)
-            logging.info("Snapshot request sent via TCP")
 
+            self.record_metric(
+                "send", "snapshot_req", request_id=request_id,
+                bytes_count=len(message)
+            )
+            self.log.info(
+                f"Snapshot request sent via TCP (request_id={request_id})"
+            )
         except Exception:
-            logging.exception(f"Failed to get snapshot")
+            self.log.exception("Failed to get snapshot")
+            self.record_metric("send_error", "snapshot_req")
 
     def tcp_loop(self):
+        buffer = bytearray()
         try:
             while self.running:
-                header = protocol.recv_exact(self.sock_TCP, 5)
-                if not header: 
+                chunk = self.sock_TCP.recv(65536)  # Pobieramy paczkę z sieci
+                if not chunk:
                     break
+                buffer.extend(chunk)
 
-                m_type, m_len = protocol.unpack_header(header)
-                payload = protocol.recv_exact(self.sock_TCP, m_len)
-                if not payload: 
-                    break
+                offset = 0
+                buf_len = len(buffer)
 
-                if m_type == protocol.MSG_RESPONSE:
-                    state, code = protocol.unpack_response(payload)
-                    success = (state == 0)
-                    msg_text = protocol.MESSAGES.get(code, "Unknown")
-                                          
-                    self.is_logged_in = success
-                    if not success:
-                        self.sock_TCP.close()
+                # Parsujemy pakiety wskazując palcem (offset), zamiast ucinać tablicę
+                while buf_len - offset >= 5:
+                    m_type, m_len = protocol.unpack_header(buffer[offset:offset + 5])
+                    total_len = 5 + m_len
 
-                    self.signals.login_result.emit(success, msg_text)
+                    if buf_len - offset < total_len:
+                        break  # Czekamy na resztę ramki w następnym recv()
 
-                elif m_type == protocol.MSG_SNAPSHOT:
-                    last_seq, history, balance, stocks = protocol.unpack_snapshot(payload)
-                    self.signals.snapshot.emit(last_seq, history, balance, stocks)
+                    payload = bytes(buffer[offset + 5: offset + total_len])
+                    offset += total_len  # Przesuwamy wskaźnik
 
+                    total_bytes = total_len
 
-                elif m_type == protocol.MSG_ORDER_RESP:
-                    status, ticker, stock_amount, avg_price, current_balance = protocol.unpack_order_resp(payload)
-                    self.signals.order_result.emit(status, ticker.decode('ascii'), avg_price, stock_amount, current_balance)
+                    if m_type == protocol.MSG_RESPONSE:
+                        state, code = protocol.unpack_response(payload)
+                        success = state == 0
+                        msg_text = protocol.MESSAGES.get(code, "Unknown")
+
+                        login_rtt = ""
+                        with self.pending_lock:
+                            if self.pending_login is not None:
+                                login_rtt = (
+                                                    time.monotonic_ns() - self.pending_login
+                                            ) / 1_000_000
+                                self.pending_login = None
+
+                        self.record_metric(
+                            "receive", "login_resp",
+                            bytes_count=total_bytes,
+                            rtt_ms=login_rtt,
+                        )
+
+                        self.is_logged_in = success
+                        if not success:
+                            try:
+                                self.sock_TCP.close()
+                            except Exception:
+                                pass
+                            self.is_connected = False
+
+                        # Wywołuj sygnały GUI tylko jeśli klient ma podłączone GUI
+                        if hasattr(self.signals, 'login_result'):
+                            self.signals.login_result.emit(success, msg_text)
+
+                    elif m_type == protocol.MSG_SNAPSHOT:
+                        last_seq, history, balance, stocks = (
+                            protocol.unpack_snapshot(payload)
+                        )
+
+                        snapshot_rtt = ""
+                        request_id = ""
+                        late = False
+                        with self.pending_lock:
+                            if self.pending_snapshots:
+                                request = self.pending_snapshots.popleft()
+                                request_id = request["id"]
+                                late = request["timed_out"]
+                                snapshot_rtt = (
+                                                       time.monotonic_ns() - request["ts_ns"]
+                                               ) / 1_000_000
+
+                        detail = f"history_items={len(history)}"
+                        if late:
+                            detail += ";late_after_timeout=true"
+
+                        self.record_metric(
+                            "receive", "snapshot_resp",
+                            request_id=request_id,
+                            sequence=last_seq,
+                            bytes_count=total_bytes,
+                            rtt_ms=snapshot_rtt,
+                            detail=detail,
+                        )
+                        if hasattr(self.signals, 'snapshot'):
+                            self.signals.snapshot.emit(
+                                last_seq, history, balance, stocks
+                            )
+
+                    elif m_type == protocol.MSG_ORDER_RESP:
+                        (
+                            status,
+                            ticker,
+                            stock_amount,
+                            avg_price,
+                            current_balance,
+                        ) = protocol.unpack_order_resp(payload)
+
+                        order_rtt = ""
+                        request_id = ""
+                        late = False
+                        with self.pending_lock:
+                            if self.pending_orders:
+                                request = self.pending_orders.popleft()
+                                request_id = request["id"]
+                                late = request["timed_out"]
+                                order_rtt = (
+                                                    time.monotonic_ns() - request["ts_ns"]
+                                            ) / 1_000_000
+
+                        detail = (
+                            f"status={status};"
+                            f"ticker={ticker.decode('ascii')}"
+                        )
+                        if late:
+                            detail += ";late_after_timeout=true"
+
+                        self.record_metric(
+                            "receive", "order_resp",
+                            request_id=request_id,
+                            bytes_count=total_bytes,
+                            rtt_ms=order_rtt,
+                            detail=detail,
+                        )
+                        if hasattr(self.signals, 'order_result'):
+                            self.signals.order_result.emit(
+                                status,
+                                ticker.decode("ascii"),
+                                avg_price,
+                                stock_amount,
+                                current_balance,
+                            )
+
+                    else:
+                        self.record_metric(
+                            "receive", f"unknown_{m_type}",
+                            bytes_count=total_bytes,
+                        )
+
+                # PRZESUWAMY BUFOR TYLKO RAZ DLA CAŁEJ PACZKI PAKIETÓW!
+                if offset > 0:
+                    del buffer[:offset]
 
         except Exception:
-            logging.exception(f"TCP Error")
+            if self.running:
+                self.log.exception("TCP Error")
+                self.record_metric("tcp_error", "tcp")
+        finally:
+            self.is_connected = False
+
+    def timeout_loop(self):
+        while self.running:
+            now = time.monotonic_ns()
+            timeout_ns = int(self.request_timeout * 1_000_000_000)
+
+            with self.pending_lock:
+                for request in self.pending_orders:
+                    if request["timed_out"]:
+                        continue
+                    age = now - request["ts_ns"]
+                    if age >= timeout_ns:
+                        request["timed_out"] = True
+                        self.record_metric(
+                            "timeout", "order_req",
+                            request_id=request["id"],
+                            rtt_ms=age / 1_000_000,
+                        )
+
+                for request in self.pending_snapshots:
+                    if request["timed_out"]:
+                        continue
+                    age = now - request["ts_ns"]
+                    if age >= timeout_ns:
+                        request["timed_out"] = True
+                        self.record_metric(
+                            "timeout", "snapshot_req",
+                            request_id=request["id"],
+                            rtt_ms=age / 1_000_000,
+                        )
+
+            time.sleep(0.25)
+
+    def close(self):
+        if not self.running:
+            return
+
+        self.running = False
+        self.is_connected = False
+        self.is_logged_in = False
+
+        for sock in (
+            self.sock_UDP_disc,
+            self.sock_UDP_feed,
+            self.sock_TCP,
+        ):
+            if sock is None:
+                continue
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+        if self.metrics_writer and self.metrics_data:
+            self.metrics_writer.writerows(self.metrics_data)
+            self.metrics_file.flush()
+
+        self.log.info("Client stopped")

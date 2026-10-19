@@ -1,175 +1,214 @@
 import sys
 import time
-import pyqtgraph as pg
+import argparse
+import random
+import signal
+import threading
 
+# Zamiast PySide / Qt - używamy lekkiej agregacji (jeśli potrzebna) i zwykłego Pythona
 from candle import TickAggregator, CandleAggregator
-from signals import CandleSignals
 from client_net import StonXClient
-from gui.plots import CandlestickChart
-from gui.login_widget import LoginWidget
-from gui.order_widget import OrderWidget
-from gui.positions_gui import PositionsWidget
 from client_state import ClientState
-from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget,
-    QHBoxLayout, QStackedWidget, QVBoxLayout
-)
 
-candle_signal = CandleSignals()
 
-# =======================
-# WIDOK WYKRESU
-# =======================
-
-class ChartWidget(QWidget):
-    def __init__(self, client, client_state):
-        super().__init__()
-
-        main_layout = QVBoxLayout(self)
-
-        top_layout = QHBoxLayout()
-
-        self.plot = pg.PlotWidget()
-        top_layout.addWidget(self.plot, 4)
-
-        self.orders = OrderWidget(client_state)
-        top_layout.addWidget(self.orders, 1)
-
-        main_layout.addLayout(top_layout, 4)
-
-        self.positions = PositionsWidget(client_state, client)
-        main_layout.addWidget(self.positions, 1)
-
-        self.chart = CandlestickChart(self.plot, max_candles=10000)
-        candle_signal.new_candle.connect(self.chart.add_candle)
-        candle_signal.live_candle.connect(self.chart.update_live_candle)
-        candle_signal.clear_chart.connect(self.chart.clear_chart)
-
-        self.orders.order_requested.connect(client.place_order)
-
-# =======================
-# OKNO GŁÓWNE
-# =======================
-
-class MainWindow(QMainWindow):
-    def __init__(self, client: StonXClient):
-        super().__init__()
-
+class FastAppCLI:
+    def __init__(self, client: StonXClient, client_state: ClientState, args):
         self.client = client
         self.client_state = client_state
-
-        self.one_sec = TickAggregator(1)
-        self.one_min = CandleAggregator(60)
-        self.last_len_sec = 0
-        self.last_len_min = 0
+        self.args = args
 
         self.syncing = True
         self.buffered_ticks = []
         self.last_seq = 0
+        self.lock = threading.RLock()
 
-        self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
+        self.running = True
+        self.bot_thread = None
 
-        self.login_widget = LoginWidget()
-        self.chart_widget = ChartWidget(self.client, client_state)
+        # Opcjonalne agregatory - włączaj tylko jeśli są niezbędne
+        self.enable_candles = False
+        if self.enable_candles:
+            self.one_sec = TickAggregator(1)
+            self.one_min = CandleAggregator(60)
+            self.last_len_sec = 0
+            self.last_len_min = 0
 
-        self.stack.addWidget(self.login_widget)
-        self.stack.addWidget(self.chart_widget)
-        self.stack.setCurrentWidget(self.login_widget)
+        # PODPIĘCIE DIRECT CALLBACKS (Zamiast sygnałów Qt)
+        # Upewnij się, że StonXClient wywołuje te metody bezpośrednio,
+        # np. `if self.on_price: self.on_price(...)`
+        self.setup_callbacks()
 
-        self.login_widget.login_requested.connect(self.do_login)
-        self.client.signals.price_update.connect(self.handle_price)
-        self.client.signals.login_result.connect(self.handle_login)
-        self.client.signals.snapshot_req.connect(self.client.get_snapshot)
-        self.client.signals.snapshot.connect(self.client_state.handle_snapshot)
-        self.client.signals.snapshot.connect(self.handle_snapshot)
-        self.client.signals.order_result.connect(self.client_state.handle_trade_confirmation)
+    def setup_callbacks(self):
+        # Podpinamy metody bezpośrednio (lub pod sygnały, jeśli klient jeszcze je ma)
+        if hasattr(self.client, "signals") and self.client.signals is not None:
+            self.client.signals.price_update.connect(self.handle_price)
+            self.client.signals.login_result.connect(self.handle_login)
+            self.client.signals.snapshot_req.connect(self.client.get_snapshot)
+            self.client.signals.snapshot.connect(self.client_state.handle_snapshot)
+            self.client.signals.snapshot.connect(self.handle_snapshot)
+            self.client.signals.order_result.connect(
+                self.client_state.handle_trade_confirmation
+            )
 
-    # ---------- LOGIN ----------
+    def start_bot_loop(self):
+        """Uruchamia generator zleceń w osobnym, lekkim wątku Pythona."""
+        if self.args.order_freq > 0 or self.args.snap_freq > 0:
+            self.bot_thread = threading.Thread(target=self._bot_loop, daemon=True)
+            self.bot_thread.start()
+
+    def _bot_loop(self):
+        last_order_time = time.monotonic()
+        last_snap_time = time.monotonic()
+
+        while self.running and self.client.running:
+            current_time = time.monotonic()
+
+            # 1. Wysyłanie zleceń wg częstotliwości
+            if self.args.order_freq > 0:
+                while current_time - last_order_time >= self.args.order_freq:
+                    side = random.choice([0, 1])
+                    self.client.place_order(side, "StonX", 100)
+                    last_order_time += self.args.order_freq
+
+            # 2. Wysyłanie zapytania o snapshot
+            if (
+                self.args.snap_freq > 0
+                and current_time - last_snap_time >= self.args.snap_freq
+            ):
+                self.syncing = True
+                self.client.get_snapshot()
+                last_snap_time = current_time
+
+            # Precyzyjny sleep – nie obciąża CPU, usypia wątek na ułamek sekundy
+            sleep_time = min(
+                self.args.order_freq if self.args.order_freq > 0 else 0.1,
+                0.01  # maksymalnie 10ms usypiania
+            )
+            time.sleep(max(0.001, sleep_time))
+
+    def stop(self):
+        self.running = False
 
     def do_login(self, login, password):
         self.client.connect_and_login(
             self.client.tcp_ip,
             self.client.tcp_port,
             login,
-            password
+            password,
         )
 
     def handle_login(self, success, msg):
-        self.login_widget.status.setText(msg)
-        if success:
-            self.stack.setCurrentWidget(self.chart_widget)
-
-    # ---------- CENY / ŚWIECE ----------
+        if not success:
+            sys.stderr.write(f"[-] Błąd logowania: {msg}\n")
 
     def handle_price(self, seq, ticker, price, ts):
         if self.syncing:
             self.buffered_ticks.append((seq, ticker, price, ts))
             return
 
-        if self.last_seq != seq - 1:
-            self.client.signals.snapshot_req.emit()
+        if seq <= self.last_seq:
+            self.client.record_metric(
+                event="price_reorder_or_duplicate",
+                message_type="price_update",
+                sequence=seq,
+                detail=f"previous_seq={self.last_seq}",
+            )
+            return
+
+        if seq != self.last_seq + 1:
+            missing = seq - self.last_seq - 1
+            self.client.record_metric(
+                event="feed_gap_detected",
+                message_type="price_update",
+                sequence=seq,
+                lost_packets=missing,
+                detail=f"previous_seq={self.last_seq}",
+            )
             self.syncing = True
+            if hasattr(self.client, "get_snapshot"):
+                self.client.get_snapshot()
+            self.buffered_ticks.append((seq, ticker, price, ts))
+            return
 
         self.last_seq = seq
-        self.one_sec.on_tick(ts, price)
 
-        if self.one_sec.current:
-            candle_signal.live_candle.emit(self.one_sec.current)
-
-        if len(self.one_sec.closed) != self.last_len_sec:
-            closed_candle = self.one_sec.closed[-1]
-            candle_signal.new_candle.emit(closed_candle)
-
-            self.one_min.on_candle(closed_candle)
-            self.last_len_sec = len(self.one_sec.closed)
-
-            if len(self.one_min.closed) != self.last_len_min:
-                self.last_len_min = len(self.one_min.closed)
-
-
-    def handle_snapshot(self, last_seq, history, _balance, _history_positions):
-        self.last_seq = last_seq
-        candle_signal.clear_chart.emit()
-        self.one_sec = TickAggregator(1)
-        self.last_len_sec = 0
-
-        for ts, price in history:
+        # Liczymy świece tylko jeśli włączone
+        if self.enable_candles:
             self.one_sec.on_tick(ts, price)
             if len(self.one_sec.closed) != self.last_len_sec:
                 closed_candle = self.one_sec.closed[-1]
-                candle_signal.new_candle.emit(closed_candle)
+                self.one_min.on_candle(closed_candle)
                 self.last_len_sec = len(self.one_sec.closed)
 
-        self.syncing = False
+    def handle_snapshot(self, last_seq, history, _balance, _history_positions):
+        self.last_seq = last_seq
 
+        if self.enable_candles:
+            self.one_sec = TickAggregator(1)
+            self.last_len_sec = 0
+            for ts, price in history:
+                self.one_sec.on_tick(ts, price)
+                if len(self.one_sec.closed) != self.last_len_sec:
+                    self.last_len_sec = len(self.one_sec.closed)
+
+        self.syncing = False
         self.buffered_ticks.sort(key=lambda x: x[0])
 
-        for seq, ticker, price, ts in self.buffered_ticks:
+        buffered = self.buffered_ticks
+        self.buffered_ticks = []
+
+        for seq, ticker, price, ts in buffered:
             if seq > self.last_seq:
                 self.handle_price(seq, ticker, price, ts)
 
-# ---------- STYLE ----------
-
-def load_style(app):
-    with open("style.qss", "r", encoding="utf-8") as f:
-        app.setStyleSheet(f.read())
-
-# ---------- START APLIKACJI ----------
 
 if __name__ == "__main__":
-    client = StonXClient()
+    parser = argparse.ArgumentParser(description="Ultra-Fast StonX CLI Client")
+    parser.add_argument("-o", "--order-freq", type=float, default=0.0, help="Częstotliwość zleceń w sek.")
+    parser.add_argument("-s", "--snap-freq", type=float, default=0.0, help="Częstotliwość snapshotów w sek.")
+    parser.add_argument("--client-id", type=str, default="unknown", help="ID klienta.")
+    parser.add_argument("--metrics-file", type=str, default=None, help="Plik CSV z metrykami.")
+    parser.add_argument("--request-timeout", type=float, default=5.0, help="Timeout.")
+
+    args = parser.parse_args()
+
+    # Usunięto QCoreApplication!
+
+    client = StonXClient(
+        client_id=args.client_id,
+        metrics_file=args.metrics_file,
+        request_timeout=args.request_timeout,
+    )
     client_state = ClientState()
+    app_cli = FastAppCLI(client, client_state, args)
+
+    def shutdown_handler(signum, frame):
+        app_cli.stop()
+        client.close()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, shutdown_handler)
+    signal.signal(signal.SIGTERM, shutdown_handler)
+
+    # Autodeteckcja serwera
     client.start_listen_udp()
+    #time.sleep(0.5)
     client.start_discovery_loop()
 
-    while client.tcp_ip is None:
-        time.sleep(0.2)
+    while client.tcp_ip is None and client.running:
+        time.sleep(0.05)
 
-    app = QApplication(sys.argv)
-    load_style(app)
+    if not client.running:
+        sys.exit(0)
 
-    window = MainWindow(client)
-    window.show()
+    time.sleep(0.5)
 
-    sys.exit(app.exec())
+    app_cli.do_login("admin", "admin")
+    app_cli.start_bot_loop()
+
+    # Zwykła, lekka pętla oczekiwania Pythona (odciąża procesor)
+    try:
+        while client.running:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        shutdown_handler(None, None)

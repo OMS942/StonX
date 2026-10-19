@@ -1,0 +1,1349 @@
+#!/usr/bin/env python3
+
+from mininet.net import Mininet
+from mininet.node import Host, OVSSwitch,OVSBridge
+from mininet.link import TCLink
+from mininet.cli import CLI
+from mininet.log import setLogLevel, info
+from mininet.clean import cleanup
+from mininet.link import Intf
+from mininet.log import setLogLevel
+
+from pathlib import Path
+from datetime import datetime
+from collections import defaultdict
+import csv
+import json
+import math
+import os
+import signal
+import statistics
+import subprocess
+import time
+import psutil
+import argparse
+
+setLogLevel('info')
+
+# ============================================================
+# ŚCIEŻKI
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+RESULTS_DIR = BASE_DIR / "results"
+
+VENV_PYTHON = "/home/mininet/venv/bin/python3"
+CLIENT_SCRIPT = BASE_DIR / "client.py"
+SERVER_SCRIPT = BASE_DIR / "server_net.py"
+
+
+# ============================================================
+# KONFIGURACJA TESTU
+# ============================================================
+
+NUM_CLIENTS = 5
+
+SERVER_IP = "10.0.0.250/24"
+
+CLIENT_PARAMS = {
+    "order_freq": 1.0,
+    "snap_freq": 10.0,
+}
+
+NETWORK = {
+    "bw": 100,       # Mbps
+    "delay": "0ms",
+    "loss": 0,        # %
+}
+
+TEST_DURATION = 30
+
+# Co ile sekund pobierać CPU/RAM/RX/TX.
+RESOURCE_SAMPLE_INTERVAL = 0.5
+
+# Timeout odpowiedzi po stronie klienta.
+CLIENT_REQUEST_TIMEOUT = 5.0
+
+# True = po uruchomieniu sieci otwiera się CLI Minineta.
+OPEN_CLI_BEFORE_TEST = False
+
+# Zakres multicastowy używany przez klienta/serwer.
+MULTICAST_CIDR = "224.0.0.0/4"
+
+
+# ============================================================
+# POMOCNICZE
+# ============================================================
+
+def start_ovs_switch_batched(switch, controllers, batch_size=25):
+    """Startuje OVSSwitch, ale dodaje jego porty do mostu w mniejszych
+    paczkach zamiast jednej mega-transakcji ovs-vsctl."""
+
+    real_intf_list = switch.intfList
+
+    switch.intfList = lambda: []
+    try:
+        switch.start(controllers)
+    finally:
+        switch.intfList = real_intf_list
+
+    port_intfs = [
+        intf for intf in switch.intfList()
+        if switch.ports.get(intf) and not intf.IP()
+    ]
+
+    info(
+        f"\n    (dodaję {len(port_intfs)} portów do {switch.name} "
+        f"w paczkach po {batch_size})\n"
+    )
+
+    for start_idx in range(0, len(port_intfs), batch_size):
+        batch = port_intfs[start_idx:start_idx + batch_size]
+
+        parts = []
+        for intf in batch:
+            port = switch.ports[intf]
+            parts.append(
+                f'-- add-port {switch} {intf} '
+                f'-- set Interface {intf} ofport_request={port}'
+            )
+
+        cmd = 'ovs-vsctl ' + ' '.join(parts)
+        output = switch.cmd(cmd)
+
+        if 'ovs-vsctl:' in output:
+            raise RuntimeError(
+                f"Błąd przy dodawaniu portów do {switch} "
+                f"(paczka od {start_idx}): {output.strip()}"
+            )
+
+
+def start_network_batched(net, batch_size=25):
+    """Odpowiednik net.start(), ale switche OVS startują z portami
+    dodawanymi w paczkach."""
+
+    if not net.built:
+        net.build()
+
+    info('*** Starting controller\n')
+    for controller in net.controllers:
+        info(controller.name + ' ')
+        controller.start()
+    info('\n')
+
+    info(f'*** Starting {len(net.switches)} switches\n')
+    for switch in net.switches:
+        info(switch.name + ' ')
+        start_ovs_switch_batched(switch, net.controllers, batch_size=batch_size)
+    info('\n')
+
+    if net.waitConn:
+        net.waitConnected()
+def parse_args():
+    parser = argparse.ArgumentParser(description="Skrypt pojedynczego eksperymentu sieciowego")
+
+    # Parametry eksperymentu
+    parser.add_argument("--num-clients", type=int, default=5, help="Liczba klientów biorących udział w teście")
+    parser.add_argument("--bw", type=int, default=100, help="Przepustowość sieci (Mbps)")
+    parser.add_argument("--delay", type=str, default="0ms", help="Opóźnienie w sieci (np. '0ms', '50ms')")
+    parser.add_argument("--loss", type=float, default=0.0, help="Procentowa utrata pakietów")
+    parser.add_argument("--order_freq", type=float, default=0.1, help="Częstotliwosć zleceń")
+    parser.add_argument("--snap_freq", type=float, default=10.0, help="Częstotliwość snapshotów")
+    parser.add_argument("--repetition", type=int, default=1, help="Numer powtórzenia tego samego zestawu parametrów")
+
+
+    # Parametry zapisu
+    parser.add_argument("--output-dir", type=str, default=RESULTS_DIR,
+                        help="Ścieżka do folderu, w którym zapisane zostaną wyniki")
+
+    return parser.parse_args()
+
+def half_delay(delay):
+    if delay.endswith("ms"):
+        delay = delay[:-2]
+    value = float(delay)
+    return f"{value / 2:g}ms"
+
+def delay_to_ms(delay):
+    """Konwertuje string opóźnienia ('0ms', '50ms', '10ms') na float w ms."""
+    if delay is None:
+        return None
+    d = str(delay).strip()
+    if d.endswith("ms"):
+        d = d[:-2]
+    elif d.endswith("s"):
+        d = str(float(d[:-1]) * 1000)
+    try:
+        return float(d)
+    except ValueError:
+        return None
+
+def percentile(values, p):
+    """Percentyl bez dodatkowych zależności."""
+    if not values:
+        return None
+
+    values = sorted(float(v) for v in values)
+
+    if len(values) == 1:
+        return values[0]
+
+    rank = (len(values) - 1) * (p / 100.0)
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
+
+    if lo == hi:
+        return values[lo]
+
+    return values[lo] + (values[hi] - values[lo]) * (rank - lo)
+
+
+def safe_mean(values):
+    return statistics.fmean(values) if values else None
+
+
+def safe_max(values):
+    return max(values) if values else None
+
+
+def safe_min(values):
+    return min(values) if values else None
+
+
+def terminate_process(process, name, timeout=1.0):
+    """Kontrolowane zakończenie procesu Mininet + fallback na SIGKILL."""
+    if process is None:
+        return
+
+    try:
+        if process.poll() is not None:
+            return
+    except Exception:
+        pass
+
+    info(f"*** Zatrzymywanie procesu: {name}\n")
+
+    try:
+        process.terminate()
+    except Exception:
+        try:
+            os.kill(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except Exception:
+            pass
+
+    try:
+        process.wait(timeout=timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception:
+        pass
+
+    info(f"*** {name} nie zakończył się po SIGTERM -> SIGKILL\n")
+
+    try:
+        process.kill()
+    except Exception:
+        try:
+            os.kill(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            pass
+
+    try:
+        process.wait(timeout=1)
+    except Exception:
+        pass
+
+
+def setup_multicast(host):
+    """Włącza multicast i dodaje trasę multicastową na hoście Mininet."""
+    intf = host.defaultIntf().name
+
+    host.cmd(f"ip link set {intf} multicast on")
+
+    # Nie przerywamy testu, jeżeli trasa już istnieje.
+    host.cmd(
+        f"ip route replace {MULTICAST_CIDR} dev {intf}"
+    )
+
+
+def read_interface_stats(host):
+    """Czyta statystyki interfejsu hosta jednym wywołaniem cat."""
+    intf = host.defaultIntf().name
+
+    paths = [
+        f"/sys/class/net/{intf}/statistics/rx_bytes",
+        f"/sys/class/net/{intf}/statistics/tx_bytes",
+        f"/sys/class/net/{intf}/statistics/rx_packets",
+        f"/sys/class/net/{intf}/statistics/tx_packets",
+    ]
+
+    result = host.cmd("cat " + " ".join(paths)).strip().split()
+
+    if len(result) != 4:
+        return {
+            "rx_bytes": 0,
+            "tx_bytes": 0,
+            "rx_packets": 0,
+            "tx_packets": 0,
+        }
+
+    return {
+        "rx_bytes": int(result[0]),
+        "tx_bytes": int(result[1]),
+        "rx_packets": int(result[2]),
+        "tx_packets": int(result[3]),
+    }
+
+
+# ============================================================
+# MONITOR ZASOBÓW / SIECI
+# ============================================================
+
+
+class ResourceMonitor:
+    def __init__(self, server, clients, output_file):
+        self.server = server
+        self.clients = clients
+        self.output_file = output_file
+
+        self.processes = {}
+        self.initial_network = {}
+        self.samples = []
+
+        # psutil wymaga pierwszego cpu_percent() jako punktu odniesienia.
+        self._register_process("server", None)
+
+        for client in clients:
+            self._register_process(client.name, None)
+
+        for host in [server] + clients:
+            self.initial_network[host.name] = read_interface_stats(host)
+
+        self.file = open(
+            output_file,
+            "w",
+            newline="",
+            encoding="utf-8",
+        )
+
+        self.writer = csv.writer(self.file, delimiter=";")
+        self.writer.writerow([
+            "time_s",
+            "host",
+            "role",
+            "pid",
+            "process_alive",
+            "cpu_percent",
+            "rss_bytes",
+            "rx_bytes",
+            "tx_bytes",
+            "rx_packets",
+            "tx_packets",
+        ])
+        self.file.flush()
+
+    def _register_process(self, name, process):
+        self.processes[name] = {
+            "process": process,
+            "psutil": None,
+            "role": "server" if name == "server" else "client",
+        }
+
+    def attach_process(self, name, process):
+        entry = self.processes[name]
+        entry["process"] = process
+
+        try:
+            p = psutil.Process(process.pid)
+            p.cpu_percent(interval=None)
+            entry["psutil"] = p
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            entry["psutil"] = None
+
+    def sample(self, elapsed_s, hosts_by_name):
+        for name, entry in self.processes.items():
+            host = hosts_by_name[name]
+            process = entry["process"]
+            p = entry["psutil"]
+
+            cpu = None
+            rss = None
+            alive = False
+            pid = ""
+
+            if process is not None:
+                pid = process.pid
+
+            if p is not None:
+                try:
+                    alive = p.is_running()
+                    if alive:
+                        cpu = p.cpu_percent(interval=None)
+                        rss = p.memory_info().rss
+                except (
+                    psutil.NoSuchProcess,
+                    psutil.AccessDenied,
+                    psutil.ZombieProcess,
+                ):
+                    alive = False
+
+            stats = read_interface_stats(host)
+
+            row = {
+                "time_s": elapsed_s,
+                "host": name,
+                "role": entry["role"],
+                "pid": pid,
+                "process_alive": alive,
+                "cpu_percent": cpu,
+                "rss_bytes": rss,
+                **stats,
+            }
+
+            self.samples.append(row)
+
+            self.writer.writerow([
+                row["time_s"],
+                row["host"],
+                row["role"],
+                row["pid"],
+                row["process_alive"],
+                row["cpu_percent"],
+                row["rss_bytes"],
+                row["rx_bytes"],
+                row["tx_bytes"],
+                row["rx_packets"],
+                row["tx_packets"],
+            ])
+
+        self.file.flush()
+
+    def close(self):
+        self.file.flush()
+        self.file.close()
+
+    def resource_summary(self):
+        summary = {}
+
+        for name in self.processes:
+            rows = [r for r in self.samples if r["host"] == name]
+
+            cpu_values = [
+                r["cpu_percent"]
+                for r in rows
+                if r["cpu_percent"] is not None
+            ]
+
+            rss_values = [
+                r["rss_bytes"]
+                for r in rows
+                if r["rss_bytes"] is not None
+            ]
+
+            if rows:
+                last = rows[-1]
+                first = rows[0]
+
+                summary[name] = {
+                    "cpu_avg_percent": safe_mean(cpu_values),
+                    "cpu_max_percent": safe_max(cpu_values),
+                    "ram_avg_bytes": safe_mean(rss_values),
+                    "ram_max_bytes": safe_max(rss_values),
+                    "rx_bytes_delta": max(
+                        0,
+                        last["rx_bytes"] - first["rx_bytes"]
+                    ),
+                    "tx_bytes_delta": max(
+                        0,
+                        last["tx_bytes"] - first["tx_bytes"]
+                    ),
+                    "rx_packets_delta": max(
+                        0,
+                        last["rx_packets"] - first["rx_packets"]
+                    ),
+                    "tx_packets_delta": max(
+                        0,
+                        last["tx_packets"] - first["tx_packets"]
+                    ),
+                }
+            else:
+                summary[name] = {}
+
+        # Dodatkowo podajemy agregat klientów.
+        client_names = [c.name for c in self.clients]
+        client_data = [summary[n] for n in client_names]
+
+        client_cpu_avg = [
+            x["cpu_avg_percent"]
+            for x in client_data
+            if x.get("cpu_avg_percent") is not None
+        ]
+
+        client_cpu_max = [
+            x["cpu_max_percent"]
+            for x in client_data
+            if x.get("cpu_max_percent") is not None
+        ]
+
+        client_ram_avg = [
+            x["ram_avg_bytes"]
+            for x in client_data
+            if x.get("ram_avg_bytes") is not None
+        ]
+
+        client_ram_max = [
+            x["ram_max_bytes"]
+            for x in client_data
+            if x.get("ram_max_bytes") is not None
+        ]
+
+        summary["aggregate_clients"] = {
+            "cpu_avg_percent_per_client": safe_mean(client_cpu_avg),
+            "cpu_max_percent_any_client": safe_max(client_cpu_max),
+            "ram_avg_bytes_per_client": safe_mean(client_ram_avg),
+            "ram_max_bytes_any_client": safe_max(client_ram_max),
+            "rx_bytes_delta_total": sum(
+                x.get("rx_bytes_delta", 0) for x in client_data
+            ),
+            "tx_bytes_delta_total": sum(
+                x.get("tx_bytes_delta", 0) for x in client_data
+            ),
+            "rx_packets_delta_total": sum(
+                x.get("rx_packets_delta", 0) for x in client_data
+            ),
+            "tx_packets_delta_total": sum(
+                x.get("tx_packets_delta", 0) for x in client_data
+            ),
+        }
+
+        return summary
+
+def get_environment_info():
+    try:
+        cpu_count = os.cpu_count()
+    except Exception:
+        cpu_count = None
+
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_kb = int(line.split()[1])
+                    break
+            else:
+                mem_kb = None
+    except Exception:
+        mem_kb = None
+
+    return {
+        "cpu_count": cpu_count,
+        "mem_total_kb": mem_kb,
+    }
+# ============================================================
+# ODCZYT EVENTÓW KLIENTÓW
+# ============================================================
+
+
+def read_client_events(run_dir, clients):
+    """Czyta *_events.csv i zwraca zdarzenia oraz statystyki wiadomości."""
+    events = []
+
+    for client in clients:
+        path = run_dir / f"{client.name}_events.csv"
+
+        if not path.exists():
+            continue
+
+        with open(path, "r", newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f, delimiter=";")
+
+            for row in reader:
+                row["_source_file"] = path.name
+                row["_client"] = client.name
+                events.append(row)
+
+    return events
+
+
+def build_message_summary(events, run_dir):
+    """Tworzy statystyki per typ wiadomości."""
+    by_type = defaultdict(lambda: {
+        "events": 0,
+        "sent": 0,
+        "received": 0,
+        "timeouts": 0,
+        "bytes": [],
+        "rtts": [],
+        "lost_packets": 0,
+    })
+
+    for row in events:
+        msg_type = row.get("message_type") or "unknown"
+        item = by_type[msg_type]
+
+        item["events"] += 1
+
+        event = row.get("event", "")
+
+        if event == "send":
+            item["sent"] += 1
+        elif event == "receive":
+            item["received"] += 1
+        elif event == "timeout":
+            item["timeouts"] += 1
+
+        try:
+            b = int(row.get("bytes") or 0)
+            if b > 0:
+                item["bytes"].append(b)
+        except (ValueError, TypeError):
+            pass
+
+        try:
+            rtt = float(row.get("rtt_ms") or "")
+            item["rtts"].append(rtt)
+        except (ValueError, TypeError):
+            pass
+
+        try:
+            item["lost_packets"] += int(
+                row.get("lost_packets") or 0
+            )
+        except (ValueError, TypeError):
+            pass
+
+    output = []
+
+    for msg_type in sorted(by_type):
+        item = by_type[msg_type]
+        sizes = item["bytes"]
+        rtts = item["rtts"]
+
+        output.append({
+            "message_type": msg_type,
+            "events": item["events"],
+            "sent": item["sent"],
+            "received": item["received"],
+            "timeouts": item["timeouts"],
+            "lost_packets": item["lost_packets"],
+            "size_min_bytes": safe_min(sizes),
+            "size_mean_bytes": safe_mean(sizes),
+            "size_max_bytes": safe_max(sizes),
+            "rtt_mean_ms": safe_mean(rtts),
+            "rtt_p50_ms": percentile(rtts, 50),
+            "rtt_p95_ms": percentile(rtts, 95),
+            "rtt_p99_ms": percentile(rtts, 99),
+            "rtt_max_ms": safe_max(rtts),
+        })
+
+    output_path = run_dir / "message_summary.csv"
+
+    with open(
+        output_path,
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "message_type",
+                "events",
+                "sent",
+                "received",
+                "timeouts",
+                "lost_packets",
+                "size_min_bytes",
+                "size_mean_bytes",
+                "size_max_bytes",
+                "rtt_mean_ms",
+                "rtt_p50_ms",
+                "rtt_p95_ms",
+                "rtt_p99_ms",
+                "rtt_max_ms",
+            ],
+            delimiter=";",
+        )
+
+        writer.writeheader()
+        writer.writerows(output)
+
+    return output
+
+
+def calculate_client_summary(events, test_duration):
+    sent = 0
+    received = 0
+    timeouts = 0
+    lost_packets = 0
+    duplicates = 0
+    rtts = []
+    app_tx_bytes = 0
+    app_rx_bytes = 0
+
+    per_client = defaultdict(lambda: {
+        "sent": 0,
+        "received": 0,
+        "timeouts": 0,
+        "lost_packets": 0,
+        "duplicates": 0,
+        "rtts": [],
+        "tx_bytes": 0,
+        "rx_bytes": 0,
+    })
+
+    for row in events:
+        client = row.get("_client", "unknown")
+        item = per_client[client]
+        event = row.get("event", "")
+
+        if event == "send":
+            sent += 1
+            item["sent"] += 1
+
+            try:
+                app_tx_bytes += int(row.get("bytes") or 0)
+                item["tx_bytes"] += int(row.get("bytes") or 0)
+            except (ValueError, TypeError):
+                pass
+
+        elif event == "receive":
+            received += 1
+            item["received"] += 1
+
+            try:
+                app_rx_bytes += int(row.get("bytes") or 0)
+                item["rx_bytes"] += int(row.get("bytes") or 0)
+            except (ValueError, TypeError):
+                pass
+
+        elif event == "timeout":
+            timeouts += 1
+            item["timeouts"] += 1
+
+        elif event == "feed_gap_detected":
+            try:
+                lost = int(row.get("lost_packets") or 0)
+            except (ValueError, TypeError):
+                lost = 0
+
+            lost_packets += lost
+            item["lost_packets"] += lost
+
+        elif event == "price_reorder_or_duplicate":
+            duplicates += 1
+            item["duplicates"] += 1
+
+        try:
+            rtt = float(row.get("rtt_ms") or "")
+            rtts.append(rtt)
+            item["rtts"].append(rtt)
+        except (ValueError, TypeError):
+            pass
+
+    duration = max(float(test_duration), 1e-9)
+
+    result = {
+        "messages_sent": sent,
+        "messages_received": received,
+        "timeouts": timeouts,
+        "feed_lost_messages": lost_packets,
+        "feed_duplicates_or_reorders": duplicates,
+        "rtt_count": len(rtts),
+        "rtt_mean_ms": safe_mean(rtts),
+        "rtt_p50_ms": percentile(rtts, 50),
+        "rtt_p95_ms": percentile(rtts, 95),
+        "rtt_p99_ms": percentile(rtts, 99),
+        "rtt_max_ms": safe_max(rtts),
+        "app_tx_bytes": app_tx_bytes,
+        "app_rx_bytes": app_rx_bytes,
+        "app_tx_bytes_per_s": app_tx_bytes / duration,
+        "app_rx_bytes_per_s": app_rx_bytes / duration,
+        "messages_sent_per_s": sent / duration,
+        "messages_received_per_s": received / duration,
+        "per_client": {},
+    }
+
+    for client, item in sorted(per_client.items()):
+        result["per_client"][client] = {
+            "messages_sent": item["sent"],
+            "messages_received": item["received"],
+            "timeouts": item["timeouts"],
+            "feed_lost_messages": item["lost_packets"],
+            "feed_duplicates_or_reorders": item["duplicates"],
+            "rtt_mean_ms": safe_mean(item["rtts"]),
+            "rtt_p95_ms": percentile(item["rtts"], 95),
+            "rtt_p99_ms": percentile(item["rtts"], 99),
+            "tx_bytes": item["tx_bytes"],
+            "rx_bytes": item["rx_bytes"],
+        }
+
+    return result
+
+
+# ============================================================
+# ZBIORCZY METRICS.CSV
+# ============================================================
+
+
+def write_metrics_csv(run_dir, config, client_summary, resource_summary, message_summary, interrupted=False):
+    """Jedna płaska linia = jeden kompletny eksperyment."""
+
+    server = resource_summary.get("server", {})
+    clients = resource_summary.get("aggregate_clients", {})
+
+    row = {
+        "run_id": run_dir.name,
+        "interrupted": interrupted,
+        "repetition": config.get("repetition", 1),
+        "num_clients": config["num_clients"],
+        "order_freq_s": config["client_params"]["order_freq"],
+        "snap_freq_s": config["client_params"]["snap_freq"],
+        "bw_mbps": config["network"]["bw"],
+        "delay": config["network"]["delay"],
+        "delay_ms": delay_to_ms(config["network"]["delay"]),
+        "loss_percent": config["network"]["loss"],
+        "test_duration_s": config["test_duration"],
+        **{
+            k: v
+            for k, v in client_summary.items()
+            if k != "per_client"
+        },
+        "server_cpu_avg_percent": server.get("cpu_avg_percent"),
+        "server_cpu_max_percent": server.get("cpu_max_percent"),
+        "server_ram_avg_bytes": server.get("ram_avg_bytes"),
+        "server_ram_max_bytes": server.get("ram_max_bytes"),
+        "server_rx_bytes": server.get("rx_bytes_delta"),
+        "server_tx_bytes": server.get("tx_bytes_delta"),
+        "server_rx_packets": server.get("rx_packets_delta"),
+        "server_tx_packets": server.get("tx_packets_delta"),
+        "clients_cpu_avg_percent": clients.get("cpu_avg_percent_per_client"),
+        "clients_cpu_max_percent": clients.get("cpu_max_percent_any_client"),
+        "clients_ram_avg_bytes": clients.get("ram_avg_bytes_per_client"),
+        "clients_ram_max_bytes": clients.get("ram_max_bytes_any_client"),
+        "clients_rx_bytes_total": clients.get("rx_bytes_delta_total"),
+        "clients_tx_bytes_total": clients.get("tx_bytes_delta_total"),
+        "clients_rx_packets_total": clients.get("rx_packets_delta_total"),
+        "clients_tx_packets_total": clients.get("tx_packets_delta_total"),
+        "message_types_measured": len(message_summary),
+    }
+
+    # Dodatkowo wybrane statystyki konkretnych typów komunikatów.
+    by_type = {
+        item["message_type"]: item
+        for item in message_summary
+    }
+
+    for msg_type in [
+        "order_req",
+        "order_resp",
+        "snapshot_req",
+        "snapshot_resp",
+        "price_update",
+    ]:
+        item = by_type.get(msg_type, {})
+        prefix = msg_type
+
+        row[f"{prefix}_count"] = item.get("events")
+        row[f"{prefix}_size_mean_bytes"] = item.get("size_mean_bytes")
+        row[f"{prefix}_size_max_bytes"] = item.get("size_max_bytes")
+        row[f"{prefix}_rtt_mean_ms"] = item.get("rtt_mean_ms")
+        row[f"{prefix}_rtt_p95_ms"] = item.get("rtt_p95_ms")
+        row[f"{prefix}_rtt_p99_ms"] = item.get("rtt_p99_ms")
+
+    output_path = run_dir / "metrics.csv"
+
+    with open(
+        output_path,
+        "w",
+        newline="",
+        encoding="utf-8",
+    ) as f:
+        writer = csv.DictWriter(
+            f,
+            fieldnames=list(row.keys()),
+            delimiter=";",
+        )
+        writer.writeheader()
+        writer.writerow(row)
+
+    return row
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+
+def main():
+    cleanup()
+
+    args = parse_args()
+
+    NUM_CLIENTS = args.num_clients
+
+    CLIENT_PARAMS = {
+        "order_freq": args.order_freq,
+        "snap_freq": args.snap_freq,
+    }
+
+    NETWORK = {
+        "bw": args.bw,  # Mbps
+        "delay": args.delay,
+        "loss": args.loss,  # %
+    }
+
+    if hasattr(args, 'output_dir') and args.output_dir:
+        run_dir = Path(args.output_dir)
+        run_id = run_dir.name  # Jako run_id posłuży nazwa folderu (np. "run_1")
+    else:
+        run_id = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        # Zakładam, że RESULTS_DIR jest zdefiniowane wyżej jako obiekt Path
+        run_dir = RESULTS_DIR / run_id
+
+    run_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    run_dir = run_dir.resolve()
+    # --- KONIEC ZMIAN ---
+
+    config = {
+        "run_id": run_id,
+        "repetition": args.repetition,
+        "environment": get_environment_info(),
+        "num_clients": NUM_CLIENTS,
+        "server_ip": SERVER_IP,
+        "client_script": str(CLIENT_SCRIPT),
+        "server_script": str(SERVER_SCRIPT),
+        "python": VENV_PYTHON,
+        "client_params": CLIENT_PARAMS,
+        "network": NETWORK,
+        "test_duration": TEST_DURATION,
+        "resource_sample_interval": RESOURCE_SAMPLE_INTERVAL,
+        "client_request_timeout": CLIENT_REQUEST_TIMEOUT,
+        "multicast_cidr": MULTICAST_CIDR,
+    }
+
+    with open(
+        run_dir / "config.json",
+        "w",
+        encoding="utf-8",
+    ) as f:
+        json.dump(config, f, indent=4)
+
+    # Środowisko procesów klient/serwer.
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["LANG"] = "C.UTF-8"
+    env["LC_ALL"] = "C.UTF-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    # Serwer zapisuje swoje zdarzenia do katalogu bieżącego eksperymentu.
+    env["STONX_RUN_DIR"] = str(run_dir)
+
+    net = None
+    server_process = None
+    client_processes = []
+    open_logs = []
+    monitor = None
+
+    server_log = None
+    client_logs = []
+
+    actual_duration = 0.0
+    interrupted = False
+
+    try:
+        # ----------------------------------------------------
+        # MININET
+        # ----------------------------------------------------
+
+        net = Mininet(
+            controller=None,
+            switch=OVSSwitch,
+            host=Host,
+            link=TCLink,
+            autoSetMacs=True,
+        )
+
+        server = net.addHost(
+            "server",
+            ip=SERVER_IP,
+        )
+
+        clients = [
+            net.addHost(f"h{i}")
+            for i in range(1, NUM_CLIENTS + 1)
+        ]
+
+        switch = net.addSwitch(
+            "s1",
+            failMode="standalone",
+        )
+
+        info("*** Tworzenie połączeń\n")
+
+        LINK_NETWORK = NETWORK.copy()
+        LINK_NETWORK["delay"] = half_delay(NETWORK["delay"])
+
+        for client in clients:
+            net.addLink(
+                client,
+                switch,
+                cls=TCLink,
+                **LINK_NETWORK,
+                max_queue_size = 1000,
+            )
+
+        net.addLink(
+            server,
+            switch,
+            cls=TCLink,
+            **LINK_NETWORK,
+            max_queue_size=1000,
+        )
+
+        # 2. Podpinamy fizyczny interfejs eth1 ZA POMOCĄ MININETA
+        # Żadnego "os.system(add-port)"! Klasa Intf zrobi to bezpiecznie pod maską.
+        ext_intf = "eth1"
+        os.system(f"ip link set {ext_intf} up")
+
+
+        info("*** Uruchamianie sieci\n")
+        start_network_batched(net, batch_size=25)
+        Intf(ext_intf, node=switch)
+
+        # 3. Konfigurujemy cały multicast JEDNĄ komendą, bezpośrednio przez obiekt switcha
+        info("*** Konfiguracja multicastu s1\n")
+        switch.cmd(
+            'ovs-vsctl set bridge s1 '
+            'mcast_snooping_enable=false '
+            'other-config:mcast-snooping-disable-flood-unregistered=false'
+        )
+
+        switch.cmd('ovs-vsctl set bridge s1 mcast_snooping_enable=true')
+
+        for host in net.hosts:
+            setup_multicast(host)
+        # ----------------------------------------------------
+        # DEBUG CLI
+        # ----------------------------------------------------
+
+        if OPEN_CLI_BEFORE_TEST:
+            info(
+                "\n*** Sieć działa. Możesz ją sprawdzić.\n"
+            )
+            info(
+                "*** Po zakończeniu wpisz 'exit', "
+                "aby rozpocząć test.\n"
+            )
+            CLI(net)
+
+        # ----------------------------------------------------
+        # MONITOR
+        # ----------------------------------------------------
+
+        hosts_by_name = {
+            server.name: server,
+            **{client.name: client for client in clients},
+        }
+
+        monitor = ResourceMonitor(
+            server,
+            clients,
+            run_dir / "system_metrics.csv",
+        )
+
+        # ----------------------------------------------------
+        # SERWER
+        # ----------------------------------------------------
+
+        info("\n*** Uruchamianie serwera\n")
+
+        server_log = open(
+            run_dir / "server.log",
+            "w",
+            encoding="utf-8",
+        )
+        open_logs.append(server_log)
+
+        server_command = [
+            VENV_PYTHON,
+            str(SERVER_SCRIPT),
+        ]
+
+        server_process = server.popen(
+            server_command,
+            stdout=server_log,
+            stderr=server_log,
+            env=env,
+        )
+
+        monitor.attach_process(
+            "server",
+            server_process,
+        )
+
+        time.sleep(2)
+
+        # ----------------------------------------------------
+        # KLIENCI
+        # ----------------------------------------------------
+
+        client_processes = []
+        client_logs = []
+
+        for client in clients:
+            info(f"*** Uruchamiam {client.name}\n")
+
+            log_file = open(
+                run_dir / f"{client.name}.log",
+                "w",
+                encoding="utf-8",
+            )
+
+            client_logs.append(log_file)
+            open_logs.append(log_file)
+
+            metrics_file = run_dir / f"{client.name}_events.csv"
+
+            client_command = [
+                VENV_PYTHON,
+                str(CLIENT_SCRIPT),
+                "--order-freq",
+                str(CLIENT_PARAMS["order_freq"]),
+                "--snap-freq",
+                str(CLIENT_PARAMS["snap_freq"]),
+                "--client-id",
+                client.name,
+                "--metrics-file",
+                str(metrics_file),
+                "--request-timeout",
+                str(CLIENT_REQUEST_TIMEOUT),
+            ]
+
+            info(
+                f"    {' '.join(client_command)}\n"
+            )
+
+            process = client.popen(
+                client_command,
+                stdout=log_file,
+                stderr=log_file,
+                env=env,
+            )
+
+            client_processes.append(process)
+
+            monitor.attach_process(
+                client.name,
+                process,
+            )
+
+            time.sleep(0.01)
+
+        # ----------------------------------------------------
+        # TEST
+        # ----------------------------------------------------
+
+        info(
+            f"\n*** TEST START: {NUM_CLIENTS} klientów, "
+            f"{TEST_DURATION}s\n"
+        )
+
+        start_time = time.monotonic()
+        next_sample = start_time
+
+        while True:
+            now = time.monotonic()
+            elapsed = now - start_time
+
+            if elapsed >= TEST_DURATION:
+                break
+
+            if now >= next_sample:
+                monitor.sample(
+                    elapsed,
+                    hosts_by_name,
+                )
+                next_sample += RESOURCE_SAMPLE_INTERVAL
+
+            # Nie śpimy pełnego interwału, żeby zachować dokładność
+            # końca testu.
+            sleep_for = min(
+                0.05,
+                max(0.0, next_sample - time.monotonic()),
+                max(0.0, TEST_DURATION - elapsed),
+            )
+
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+
+        actual_duration = time.monotonic() - start_time
+
+        # Ostatnia próbka zasobów.
+        monitor.sample(
+            actual_duration,
+            hosts_by_name,
+        )
+
+        info(
+            f"\n*** TEST END ({actual_duration:.3f}s)\n"
+        )
+
+    except KeyboardInterrupt:
+        interrupted = True
+        info("\n*** Test przerwany przez użytkownika\n")
+
+        if 'start_time' in locals():
+            actual_duration = time.monotonic() - start_time
+
+            if monitor is not None and net is not None:
+                try:
+                    monitor.sample(
+                        actual_duration,
+                        hosts_by_name,
+                    )
+                except Exception:
+                    pass
+
+    finally:
+        # ----------------------------------------------------
+        # ZATRZYMANIE PROCESÓW
+        # ----------------------------------------------------
+
+        for i, process in enumerate(client_processes, start=1):
+            terminate_process(
+                process,
+                f"h{i}",
+            )
+
+        terminate_process(
+            server_process,
+            "server",
+        )
+
+        # Procesy zostały zatrzymane -> teraz można bezpiecznie zamknąć logi.
+        for log_file in open_logs:
+            try:
+                log_file.flush()
+                log_file.close()
+            except Exception:
+                pass
+
+        if monitor is not None:
+            try:
+                monitor.close()
+            except Exception:
+                pass
+
+        # ----------------------------------------------------
+        # ANALIZA DANYCH
+        # ----------------------------------------------------
+
+        try:
+            events = read_client_events(
+                run_dir,
+                clients if net is not None else [],
+            )
+        except Exception:
+            events = []
+
+        try:
+            client_summary = calculate_client_summary(
+                events,
+                actual_duration or TEST_DURATION,
+            )
+        except Exception:
+            client_summary = {}
+
+        try:
+            message_summary = build_message_summary(
+                events,
+                run_dir,
+            )
+        except Exception:
+            message_summary = []
+
+        try:
+            resources = (
+                monitor.resource_summary()
+                if monitor is not None
+                else {}
+            )
+        except Exception:
+            resources = {}
+
+        # ----------------------------------------------------
+        # SUMMARY.JSON
+        # ----------------------------------------------------
+
+        summary = {
+            "run_id": run_id,
+            "interrupted": interrupted,
+            "duration_s": actual_duration,
+            "configuration": config,
+            "messages": client_summary,
+            "resources": resources,
+            "message_types": message_summary,
+        }
+
+        with open(
+            run_dir / "summary.json",
+            "w",
+            encoding="utf-8",
+        ) as f:
+            json.dump(
+                summary,
+                f,
+                indent=4,
+                ensure_ascii=False,
+            )
+
+        # ----------------------------------------------------
+        # METRICS.CSV
+        # ----------------------------------------------------
+
+        try:
+            write_metrics_csv(
+                run_dir,
+                {
+                    **config,
+                    "test_duration": actual_duration,
+                },
+                client_summary,
+                resources,
+                message_summary,
+                interrupted=interrupted,
+            )
+        except Exception as e:
+            info(
+                f"*** Nie udało się zapisać metrics.csv: {e}\n"
+            )
+
+        # ----------------------------------------------------
+        # MININET STOP
+        # ----------------------------------------------------
+
+        if net is not None:
+            try:
+                net.stop()
+            except Exception:
+                pass
+
+        info(
+            f"\n*** Wyniki zapisane w:\n"
+            f"    {run_dir}\n"
+        )
+        info("*** Pliki: config.json, summary.json, metrics.csv, ")
+        info("system_metrics.csv, message_summary.csv oraz logi/events klientów.\n")
+
+
+if __name__ == "__main__":
+    main()

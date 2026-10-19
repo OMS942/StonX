@@ -3,6 +3,7 @@ import time
 import math
 import random
 import protocol
+import json
 
 class ExchangeEngine:
     def __init__(self):
@@ -10,7 +11,7 @@ class ExchangeEngine:
         self.active_clients = {}
         self.running = True
         self.seq = 0
-        self.current_price = {"StonX" : 1000.0}
+        self.current_price = {"StonX" : 25000.0}
         self.base_volatility = 0.02
         self.current_volatility = 0.02
         self.current_trend = 0.0001
@@ -20,6 +21,11 @@ class ExchangeEngine:
         self.sentiment = 0.0
         self.history = []
         self.ticker = ["StonX"]
+
+        self.static_history = []
+
+        with open("dane.json", "r", encoding="utf-8") as plik:
+            self.history = json.load(plik)
 
         self.accounts = {
             "admin": {"nick": "TEST", "password": "admin", "balance": 10000000.0,
@@ -92,7 +98,7 @@ class ExchangeEngine:
 
     def get_snapshot(self, user):
         with self.lock:
-            return self.seq, self.history[-40000:], self.accounts[user]["balance"], self.accounts[user]["stocks"]
+            return self.seq, self.history[-1000:], self.accounts[user]["balance"], self.accounts[user]["stocks"]
 
     def authenticate(self, login, password):
         if login in self.accounts and self.accounts[login]["password"] == password:
@@ -150,7 +156,7 @@ class ExchangeEngine:
         impact_factor = (amount / 100.0)
 
         if side == 1:  # SELL
-            self.current_trend -= (impact_factor * 0.1)
+            self.current_trend -= (impact_factor * 0.01)
             self.current_volatility += (impact_factor * 0.05)
             price *= (1.0 - (impact_factor * 0.005))
             if impact_factor > 0.5:
