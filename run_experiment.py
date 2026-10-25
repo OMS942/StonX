@@ -41,7 +41,7 @@ SERVER_SCRIPT = BASE_DIR / "server_net.py"
 # KONFIGURACJA TESTU
 # ============================================================
 
-NUM_CLIENTS = 5
+NUM_CLIENTS = 10
 
 SERVER_IP = "10.0.0.250/24"
 
@@ -148,7 +148,7 @@ def parse_args():
     parser.add_argument("--delay", type=str, default="0ms", help="Opóźnienie w sieci (np. '0ms', '50ms')")
     parser.add_argument("--loss", type=float, default=5.0, help="Procentowa utrata pakietów")
     parser.add_argument("--order_freq", type=float, default=0.1, help="Częstotliwosć zleceń")
-    parser.add_argument("--snap_freq", type=float, default=5.0, help="Częstotliwość snapshotów")
+    parser.add_argument("--snap_freq", type=float, default=0.0, help="Częstotliwość snapshotów")
     parser.add_argument("--repetition", type=int, default=1, help="Numer powtórzenia tego samego zestawu parametrów")
 
 
