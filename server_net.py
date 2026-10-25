@@ -560,8 +560,10 @@ def client_handle(conn, addr):
                     )
                     continue
 
+                seq_list = protocol.unpack_snapshot_req(payload)
+
                 snapshot = protocol.pack_snapshot(
-                    *engine.get_snapshot(authenticated_user)
+                    *engine.get_snapshot(authenticated_user, seq_list)
                 )
 
                 processing_ms = (

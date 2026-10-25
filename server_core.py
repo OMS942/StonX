@@ -24,8 +24,11 @@ class ExchangeEngine:
 
         self.static_history = []
 
-        with open("dane.json", "r", encoding="utf-8") as plik:
+        with open("output.json", "r", encoding="utf-8") as plik:
             self.history = json.load(plik)
+
+        last_row = self.history[-1]
+        self.seq = last_row[2]
 
         self.accounts = {
             "admin": {"nick": "TEST", "password": "admin", "balance": 10000000.0,
@@ -39,7 +42,7 @@ class ExchangeEngine:
     def update_price(self):
         with self.lock:
             ts = time.time()
-            self.history.append((ts, self.current_price["StonX"]))
+            self.history.append((ts, self.current_price["StonX"], self.seq))
             self.current_price["StonX"] = self.next_price(self.current_price["StonX"])
             self.seq += 1
 
@@ -96,9 +99,18 @@ class ExchangeEngine:
                 else:
                     return False, ticker, -current_amount, current_avg_price, user_account["balance"]
 
-    def get_snapshot(self, user):
+    def get_snapshot(self, user, missing_seqs=None, limit=1000):
         with self.lock:
-            return self.seq, self.history[-1000:], self.accounts[user]["balance"], self.accounts[user]["stocks"]
+            if missing_seqs is not None:
+                requested_history = [
+                    self.history[s] for s in missing_seqs
+                    if 0 <= s < len(self.history)
+                ]
+            else:
+                requested_history = self.history[-limit:]
+
+            user_account = self.accounts[user]
+            return requested_history, user_account["balance"], user_account["stocks"]
 
     def authenticate(self, login, password):
         if login in self.accounts and self.accounts[login]["password"] == password:
