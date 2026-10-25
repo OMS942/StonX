@@ -42,9 +42,9 @@ class ExchangeEngine:
     def update_price(self):
         with self.lock:
             ts = time.time()
-            self.history.append((ts, self.current_price["StonX"], self.seq))
             self.current_price["StonX"] = self.next_price(self.current_price["StonX"])
             self.seq += 1
+            self.history.append((ts, self.current_price["StonX"], self.seq))
 
             return self.seq, self.ticker[0], self.current_price["StonX"], ts
 
@@ -101,11 +101,14 @@ class ExchangeEngine:
 
     def get_snapshot(self, user, missing_seqs=None, limit=1000):
         with self.lock:
-            if missing_seqs is not None:
-                requested_history = [
-                    self.history[s] for s in missing_seqs
-                    if 0 <= s < len(self.history)
-                ]
+            if missing_seqs:
+                requested_history = []
+                if self.history:
+                    first_seq = self.history[0][2]
+                    for s in missing_seqs:
+                        idx = s - first_seq
+                        if 0 <= idx < len(self.history):
+                            requested_history.append(self.history[idx])
             else:
                 requested_history = self.history[-limit:]
 
