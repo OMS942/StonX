@@ -56,7 +56,7 @@ NETWORK = {
     "loss": 0,        # %
 }
 
-TEST_DURATION = 30
+TEST_DURATION = 60
 
 # Co ile sekund pobierać CPU/RAM/RX/TX.
 RESOURCE_SAMPLE_INTERVAL = 0.5
@@ -146,9 +146,9 @@ def parse_args():
     parser.add_argument("--num-clients", type=int, default=5, help="Liczba klientów biorących udział w teście")
     parser.add_argument("--bw", type=int, default=100, help="Przepustowość sieci (Mbps)")
     parser.add_argument("--delay", type=str, default="0ms", help="Opóźnienie w sieci (np. '0ms', '50ms')")
-    parser.add_argument("--loss", type=float, default=0.0, help="Procentowa utrata pakietów")
+    parser.add_argument("--loss", type=float, default=5.0, help="Procentowa utrata pakietów")
     parser.add_argument("--order_freq", type=float, default=0.1, help="Częstotliwosć zleceń")
-    parser.add_argument("--snap_freq", type=float, default=10.0, help="Częstotliwość snapshotów")
+    parser.add_argument("--snap_freq", type=float, default=0.0, help="Częstotliwość snapshotów")
     parser.add_argument("--repetition", type=int, default=1, help="Numer powtórzenia tego samego zestawu parametrów")
 
 
