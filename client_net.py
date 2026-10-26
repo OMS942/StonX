@@ -43,6 +43,8 @@ class StonXClient:
         self.tcp_port = None
         self.tcp_ip = None
 
+        self.fed_seq = 0
+
         # 1. Gniazdo wysyłające DISCOVERY (Port losowy)
         # Nie bindujemy go do PORT (5000)! System sam przypisze wolny port ephemeral (np. 43123).
         self.sock_UDP_disc = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -191,6 +193,23 @@ class StonXClient:
                     self.signals.price_update.emit(
                         seq, ticker.decode("ascii"), price, ts
                     )
+
+                elif m_type == protocol.MSG_PRICE_UPDATE_FEC:
+                    ticker, ticks = protocol.unpack_price_update_fec(payload)
+                    newest = ticks[-1][0]
+                    self.record_metric("receive", "price_update_fec",
+                                       sequence=newest, bytes_count=len(data))
+
+                    print("pkt type:", m_type, "fed_seq:", self.fed_seq,
+                          "ticks:", [t[0] for t in ticks] if m_type == protocol.MSG_PRICE_UPDATE_FEC else None)
+
+                    for seq, price, ts in ticks:
+                        if seq <= self.fed_seq:
+                            continue
+                        if seq != newest:
+                            self.record_metric("fec_recovered", "price_update", sequence=seq)
+                        self.fed_seq = seq
+                        self.signals.price_update.emit(seq, ticker.decode("ascii"), price, ts)
 
             except socket.timeout:
                 continue

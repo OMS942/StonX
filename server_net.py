@@ -11,6 +11,7 @@ import threading
 import time
 import queue
 from pathlib import Path
+from collections import deque
 
 import protocol
 from server_core import ExchangeEngine
@@ -377,18 +378,16 @@ def udp_listen(sock):
 
 
 def udp_send(sock):
+    FEC_R = 3
+
+    window = deque(maxlen=FEC_R + 1)
     while engine.running:
         try:
             started = time.monotonic_ns()
 
             seq, ticker, price, ts = engine.update_price()
-            message = protocol.pack_price_update(
-                seq,
-                ticker,
-                price,
-                ts,
-            )
-
+            window.append((seq, price, ts))
+            message = protocol.pack_price_update_fec(ticker, list(window))
             sock.sendto(message, (MCAST_GRP, PORT_UDP))
 
             processing_ms = (

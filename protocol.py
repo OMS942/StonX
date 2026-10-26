@@ -13,6 +13,7 @@ MSG_DISCOVERY_REQ = 8
 MSG_DISCOVERY_RESP = 9
 MSG_ERROR = 10
 MSG_RESPONSE = 11
+MSG_PRICE_UPDATE_FEC = 12
 
 # Order types & Statuses
 BUY_ORDER = 0
@@ -89,6 +90,27 @@ def pack_price_update(seq_num, ticker, price, timestamp):
 def unpack_price_update(data):
     seq, ticker, price, ts = ST_PRICE_UPDATE.unpack(data)
     return seq, ticker.rstrip(b'\x00'), price, ts
+
+def pack_price_update_fec(ticker, ticks):
+    # ticks: [(seq, price, ts), ...] rosnąco
+    t = ticker.encode("ascii")
+    payload = bytearray(struct.pack("!BB", len(t), len(ticks)))
+    payload.extend(t)
+    for seq, price, ts in ticks:
+        payload.extend(struct.pack("!Idd", seq, price, ts))
+    return _pack_message(MSG_PRICE_UPDATE_FEC, bytes(payload))
+
+
+def unpack_price_update_fec(data):
+    t_len, count = struct.unpack_from("!BB", data, 0)
+    offset = 2
+    ticker = data[offset:offset + t_len]
+    offset += t_len
+    ticks = []
+    for _ in range(count):
+        ticks.append(struct.unpack_from("!Idd", data, offset))
+        offset += 20
+    return ticker, ticks
 
 def pack_discovery_req():
     return ST_HEADER.pack(MSG_DISCOVERY_REQ, 0)
