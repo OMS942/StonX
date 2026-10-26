@@ -11,7 +11,7 @@ class ClientState(QObject):
         self.balance = 0.0
         self.orders_history = []
 
-    def handle_snapshot(self, _last_seq, _history, balance, history_positions):
+    def handle_snapshot(self, _history, balance, history_positions):
         self.balance = balance
         self.portfolio = {}
         for ticker, data in history_positions.items():

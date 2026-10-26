@@ -20,6 +20,7 @@ class FastAppCLI:
         self.syncing = True
         self.buffered_ticks = []
         self.last_seq = 0
+        self.history = {}
         self.lock = threading.RLock()
 
         self.running = True
@@ -76,7 +77,7 @@ class FastAppCLI:
                 and current_time - last_snap_time >= self.args.snap_freq
             ):
                 self.syncing = True
-                self.client.get_snapshot()
+                self.client.get_snapshot([])
                 last_snap_time = current_time
 
             # Precyzyjny sleep – nie obciąża CPU, usypia wątek na ułamek sekundy
@@ -125,12 +126,12 @@ class FastAppCLI:
                 detail=f"previous_seq={self.last_seq}",
             )
             self.syncing = True
-            if hasattr(self.client, "get_snapshot"):
-                self.client.get_snapshot()
+            self.client.get_snapshot(list(range(self.last_seq + 1, seq)))
             self.buffered_ticks.append((seq, ticker, price, ts))
             return
 
         self.last_seq = seq
+        self.history[seq] = (ts, price)
 
         # Liczymy świece tylko jeśli włączone
         if self.enable_candles:
@@ -140,13 +141,23 @@ class FastAppCLI:
                 self.one_min.on_candle(closed_candle)
                 self.last_len_sec = len(self.one_sec.closed)
 
-    def handle_snapshot(self, last_seq, history, _balance, _history_positions):
-        self.last_seq = last_seq
+    def handle_snapshot(self, history, _balance, _stocks):
+        for ts, price, seq in history:
+            self.history[seq] = (ts, price)
+
+        # pierwszy snapshot: nie mamy jeszcze punktu odniesienia
+        if self.last_seq == 0 and self.history:
+            self.last_seq = min(self.history) - 1
+
+        # przesuwamy last_seq tylko przez ciągłe seq
+        while self.last_seq + 1 in self.history:
+            self.last_seq += 1
 
         if self.enable_candles:
             self.one_sec = TickAggregator(1)
             self.last_len_sec = 0
-            for ts, price in history:
+            for seq in sorted(self.history):
+                ts, price = self.history[seq]
                 self.one_sec.on_tick(ts, price)
                 if len(self.one_sec.closed) != self.last_len_sec:
                     self.last_len_sec = len(self.one_sec.closed)

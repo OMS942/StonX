@@ -131,21 +131,36 @@ def pack_response(status, code):
 def unpack_response(data):
     return ST_RESPONSE.unpack(data)
 
-def pack_snapshot_req():
-    payload = ST_SNAPSHOT_REQ.pack(123)
+
+def pack_snapshot_req(seq_list=None):
+    if seq_list is None:
+        seq_list = []
+
+    count = len(seq_list)
+
+    fmt = f"!H{count}I"
+
+    payload = struct.pack(fmt, count, *seq_list)
     return _pack_message(MSG_SNAPSHOT_REQ, payload)
 
-def unpack_snapshot_req(data):
-    return ST_SNAPSHOT_REQ.unpack(data)
 
-def pack_snapshot(last_seq, price_history, balance, stocks):
+def unpack_snapshot_req(data):
+    (count,) = struct.unpack("!H", data[:2])
+
+    seq_list = []
+    if count > 0:
+        seq_list = list(struct.unpack(f"!{count}I", data[2:]))
+
+    return seq_list
+
+def pack_snapshot(price_history, balance, stocks):
     payload = bytearray()
 
-    payload.extend(struct.pack("!IdI", last_seq, balance, len(price_history)))
+    payload.extend(struct.pack("!dI", balance, len(price_history)))
 
-    st_hist_item = struct.Struct("!dd")
-    for ts, price in price_history:
-        payload.extend(st_hist_item.pack(ts, price))
+    st_hist_item = struct.Struct("!ddI")
+    for ts, price, seq in price_history:
+        payload.extend(st_hist_item.pack(ts, price, seq))
 
     payload.extend(struct.pack("!I", len(stocks)))
 
@@ -163,16 +178,16 @@ def pack_snapshot(last_seq, price_history, balance, stocks):
 def unpack_snapshot(data):
     offset = 0
 
-    last_seq, balance, price_len = struct.unpack_from("!IdI", data, offset)
-    offset += struct.calcsize("!IdI")
+    balance, price_len = struct.unpack_from("!dI", data, offset)
+    offset += struct.calcsize("!dI")
 
     prices = []
-    st_hist = struct.Struct("!dd")
+    st_hist = struct.Struct("!ddI")
     hist_size = st_hist.size
 
     for _ in range(price_len):
-        item = st_hist.unpack_from(data, offset)
-        prices.append(item)
+        ts, price, seq = st_hist.unpack_from(data, offset)
+        prices.append((ts, price, seq))
         offset += hist_size
 
     stocks = {}
@@ -194,7 +209,7 @@ def unpack_snapshot(data):
 
         stocks[ticker] = {'amount': amount, 'avg_price': avg_price}
 
-    return last_seq, prices, balance, stocks
+    return prices, balance, stocks
 
 
 def pack_order_req(type, ticker, amount):

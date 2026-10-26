@@ -263,9 +263,9 @@ class StonXClient:
             self.log.exception("Failed to place order")
             self.record_metric("send_error", "order_req")
 
-    def get_snapshot(self):
+    def get_snapshot(self, seq_list):
         try:
-            message = protocol.pack_snapshot_req()
+            message = protocol.pack_snapshot_req(seq_list)
             request_id = self.next_snapshot_id
             self.next_snapshot_id += 1
             send_time = time.monotonic_ns()
@@ -347,10 +347,11 @@ class StonXClient:
                         if hasattr(self.signals, 'login_result'):
                             self.signals.login_result.emit(success, msg_text)
 
+
                     elif m_type == protocol.MSG_SNAPSHOT:
-                        last_seq, history, balance, stocks = (
-                            protocol.unpack_snapshot(payload)
-                        )
+                        history, balance, stocks = protocol.unpack_snapshot(payload)
+
+                        last_seq = max((item[2] for item in history), default=0)
 
                         snapshot_rtt = ""
                         request_id = ""
@@ -377,9 +378,7 @@ class StonXClient:
                             detail=detail,
                         )
                         if hasattr(self.signals, 'snapshot'):
-                            self.signals.snapshot.emit(
-                                last_seq, history, balance, stocks
-                            )
+                            self.signals.snapshot.emit(history, balance, stocks)
 
                     elif m_type == protocol.MSG_ORDER_RESP:
                         (

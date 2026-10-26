@@ -41,7 +41,7 @@ SERVER_SCRIPT = BASE_DIR / "server_net.py"
 # KONFIGURACJA TESTU
 # ============================================================
 
-NUM_CLIENTS = 5
+NUM_CLIENTS = 10
 
 SERVER_IP = "10.0.0.250/24"
 
