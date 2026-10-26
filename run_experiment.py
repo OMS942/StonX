@@ -143,7 +143,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Skrypt pojedynczego eksperymentu sieciowego")
 
     # Parametry eksperymentu
-    parser.add_argument("--num-clients", type=int, default=5, help="Liczba klientów biorących udział w teście")
+    parser.add_argument("--num-clients", type=int, default=10, help="Liczba klientów biorących udział w teście")
     parser.add_argument("--bw", type=int, default=100, help="Przepustowość sieci (Mbps)")
     parser.add_argument("--delay", type=str, default="0ms", help="Opóźnienie w sieci (np. '0ms', '50ms')")
     parser.add_argument("--loss", type=float, default=5.0, help="Procentowa utrata pakietów")
