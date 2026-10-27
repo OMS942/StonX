@@ -43,7 +43,10 @@ class StonXClient:
         self.tcp_port = None
         self.tcp_ip = None
 
-        self.fed_seq = 0
+        self.fed_seq = None
+        self.pending = {}   # seq -> (ticker, price, ts), czeka na emisję
+        self.blocks = {}    # block_start -> {seq: surowy payload}
+        self.parity = {}    # block_start -> XOR
 
         # 1. Gniazdo wysyłające DISCOVERY (Port losowy)
         # Nie bindujemy go do PORT (5000)! System sam przypisze wolny port ephemeral (np. 43123).
@@ -103,6 +106,52 @@ class StonXClient:
             target=self.timeout_loop, daemon=True
         )
         self.timeout_thread.start()
+
+    def _emit(self, seq):
+        ticker, price, ts = self.pending.pop(seq)
+        self.fed_seq = seq
+        self.signals.price_update.emit(seq, ticker, price, ts)
+
+    def _try_recover(self, nxt):
+        K = protocol.XOR_K
+        start = nxt - nxt % K
+        par = self.parity.get(start)
+        have = self.blocks.get(start, {})
+        if par is None or len(have) != K - 1:
+            return False
+        acc = bytearray(par)
+        for p in have.values():
+            for i, b in enumerate(p):
+                acc[i] ^= b
+        seq, ticker, price, ts = protocol.unpack_price_update(bytes(acc))
+        if seq != nxt:
+            return False
+        have[seq] = bytes(acc)
+        self.pending[seq] = (ticker.decode("ascii"), price, ts)
+        self.record_metric("xor_recovered", "price_update", sequence=seq)
+        return True
+
+    def _flush(self):
+        K = protocol.XOR_K
+        while self.pending:
+            nxt = self.fed_seq + 1
+            if nxt in self.pending:
+                self._emit(nxt)
+                continue
+            # luka na nxt
+            if self._try_recover(nxt):
+                continue
+            if max(self.pending) // K > nxt // K:
+                # tick z kolejnego bloku, a parity nie pomogło: rezygnujemy,
+                # handle_price wykryje lukę i zażąda snapshotu selektywnego
+                self.record_metric("xor_unrecoverable", "price_update", sequence=nxt)
+                self._emit(min(self.pending))
+                continue
+            return  # czekamy na parity albo na kolejne ticki
+
+        for d in (self.blocks, self.parity):
+            for k in [k for k in d if k < self.fed_seq - 2 * protocol.XOR_K]:
+                del d[k]
 
     def record_metric(self, event, message_type="", request_id="", sequence="", bytes_count="", rtt_ms="",
                       lost_packets="", detail=""):
@@ -184,32 +233,19 @@ class StonXClient:
 
                 if m_type == protocol.MSG_PRICE_UPDATE:
                     seq, ticker, price, ts = protocol.unpack_price_update(payload)
+                    self.record_metric("receive", "price_update", sequence=seq, bytes_count=len(data))
+                    if self.fed_seq is None:
+                        self.fed_seq = seq - 1
+                    if seq > self.fed_seq:
+                        self.blocks.setdefault(seq - seq % protocol.XOR_K, {})[seq] = payload
+                        self.pending[seq] = (ticker.decode("ascii"), price, ts)
+                        self._flush()
 
-                    self.record_metric(
-                        "receive", "price_update",
-                        sequence=seq,
-                        bytes_count=len(data),
-                    )
-                    self.signals.price_update.emit(
-                        seq, ticker.decode("ascii"), price, ts
-                    )
-
-                elif m_type == protocol.MSG_PRICE_UPDATE_FEC:
-                    ticker, ticks = protocol.unpack_price_update_fec(payload)
-                    newest = ticks[-1][0]
-                    self.record_metric("receive", "price_update_fec",
-                                       sequence=newest, bytes_count=len(data))
-
-                    print("pkt type:", m_type, "fed_seq:", self.fed_seq,
-                          "ticks:", [t[0] for t in ticks] if m_type == protocol.MSG_PRICE_UPDATE_FEC else None)
-
-                    for seq, price, ts in ticks:
-                        if seq <= self.fed_seq:
-                            continue
-                        if seq != newest:
-                            self.record_metric("fec_recovered", "price_update", sequence=seq)
-                        self.fed_seq = seq
-                        self.signals.price_update.emit(seq, ticker.decode("ascii"), price, ts)
+                elif m_type == protocol.MSG_PARITY:
+                    start, xor = protocol.unpack_parity(payload)
+                    self.record_metric("receive", "parity", sequence=start, bytes_count=len(data))
+                    self.parity[start] = xor
+                    self._flush()
 
             except socket.timeout:
                 continue

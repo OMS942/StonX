@@ -378,17 +378,26 @@ def udp_listen(sock):
 
 
 def udp_send(sock):
-    FEC_R = 3
-
-    window = deque(maxlen=FEC_R + 1)
+    acc = None
     while engine.running:
         try:
             started = time.monotonic_ns()
 
             seq, ticker, price, ts = engine.update_price()
-            window.append((seq, price, ts))
-            message = protocol.pack_price_update_fec(ticker, list(window))
+            message = protocol.pack_price_update(seq, ticker, price, ts)
             sock.sendto(message, (MCAST_GRP, PORT_UDP))
+
+            payload = message[5:]
+            K = protocol.XOR_K
+            if seq % K == 0:
+                acc = bytearray(payload)
+            elif acc is not None:
+                for i, b in enumerate(payload):
+                    acc[i] ^= b
+            if acc is not None and seq % K == K - 1:
+                sock.sendto(protocol.pack_parity(seq - (K - 1), acc), (MCAST_GRP, PORT_UDP))
+                acc = None
+
 
             processing_ms = (
                 time.monotonic_ns() - started

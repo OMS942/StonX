@@ -14,6 +14,9 @@ MSG_DISCOVERY_RESP = 9
 MSG_ERROR = 10
 MSG_RESPONSE = 11
 MSG_PRICE_UPDATE_FEC = 12
+MSG_PARITY = 13
+
+XOR_K = 4
 
 # Order types & Statuses
 BUY_ORDER = 0
@@ -82,6 +85,13 @@ def recv_exact(sock, n):
     return buf
 
 # --- PACKING / UNPACKING ---
+
+def pack_parity(block_start, xor_payload):
+    return _pack_message(MSG_PARITY, struct.pack("!I", block_start) + bytes(xor_payload))
+
+def unpack_parity(data):
+    (start,) = struct.unpack_from("!I", data, 0)
+    return start, data[4:]
 
 def pack_price_update(seq_num, ticker, price, timestamp):
     payload = ST_PRICE_UPDATE.pack(seq_num, ticker.encode('ascii'), price, timestamp)
