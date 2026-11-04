@@ -20,7 +20,7 @@ def _env_f(name, default):
     return float(os.environ.get(name, default))
 
 
-MAX_W = _env_f("STONX_CC_MAXW", 64)
+MAX_W = _env_f("STONX_CC_MAXW", 256)   # > BDP+kolejka w testach (10 Mb/s x 100 ms ~ 105 chunków)
 
 
 class FixedWindow:
@@ -117,7 +117,7 @@ def cc_for(ip):
 
 
 # --- ślad cwnd (do korelacji z RTT zleceń) ---
-TRACE_FIELDS = ["timestamp_mono_ns", "peer", "transfer_id", "cc", "t_ms", "cwnd", "inflight", "srtt_ms", "event"]
+TRACE_FIELDS = ["timestamp_wall", "timestamp_mono_ns", "peer", "transfer_id", "cc", "t_ms", "cwnd", "inflight", "srtt_ms", "event"]
 _trace_lock = threading.Lock()
 
 
@@ -193,7 +193,7 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
 
     def mark(event):
         if trace is not None:
-            trace.append((time.monotonic_ns(), (time.monotonic() - t0) * 1000, cc.cwnd, len(inflight),
+            trace.append((time.time(), time.monotonic_ns(), (time.monotonic() - t0) * 1000, cc.cwnd, len(inflight),
                           "" if srtt is None else srtt * 1000, event))
 
     def send(idx, retx):
@@ -310,7 +310,7 @@ def run(ip, port, tid, payload, cc, on_event=_noop):
     trace = []
     with cc.lock:
         stats = send_snapshot(ip, port, tid, payload, cc, trace=trace, on_event=on_event)
-    _write_trace([(ns, ip, tid, CC_SPEC, f"{t:.3f}", f"{w:.3f}", infl,
+    _write_trace([(f"{wall:.6f}", ns, ip, tid, CC_SPEC, f"{t:.3f}", f"{w:.3f}", infl,
                    srtt if srtt == "" else f"{srtt:.3f}", ev)
-                  for ns, t, w, infl, srtt, ev in trace])
+                  for wall, ns, t, w, infl, srtt, ev in trace])
     return stats

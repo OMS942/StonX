@@ -8,16 +8,23 @@ if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
 
-def run_tests(num_clients, bw, delay, loss, order_freq=0.5, snap_freq=10, num_runs=1):
+def run_tests(num_clients, bw, delay, loss, order_freq=0.5, snap_freq=10, num_runs=1,
+              results_root="results", **snapshot_args):
     """
     Uruchamia serię testów dla zadanej konfiguracji sieciowej i liczby klientów.
+
+    snapshot_args (opcjonalne, gałąź RUDP-metrics): variant, mix, cc, fec_k, queue, snap_limit, duration
+    -> przekazywane do run_experiment.py jako --variant, --mix, --cc, --fec-k, --queue, --snap-limit, --duration.
     """
     # Znacznik czasu dla konkretnej serii
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     # Przejrzysta nazwa folderu na podstawie parametrów
     exp_name = f"exp_c{num_clients}_bw{bw}_d{delay}_l{loss}_order{order_freq}_snap{snap_freq}"
-    base_results_dir = os.path.join("results", f"{exp_name}_{timestamp}")
+    for key, value in snapshot_args.items():
+        if value not in (None, ""):
+            exp_name += f"_{key}{str(value).replace(':', '').replace(',', '+')}"
+    base_results_dir = os.path.join(results_root, f"{exp_name}_{timestamp}")
 
     print(f"=== Rozpoczynam serię: {exp_name} ===")
     print(f"Klienci: {num_clients} | Sieć: {bw}Mbps, {delay}, {loss}% utraty")
@@ -37,6 +44,9 @@ def run_tests(num_clients, bw, delay, loss, order_freq=0.5, snap_freq=10, num_ru
             "--output-dir", run_output_dir,
             "--repetition", str(run_id),
         ]
+        for key, value in snapshot_args.items():
+            if value not in (None, ""):
+                cmd += [f"--{key.replace('_', '-')}", str(value)]
 
         print(f"  -> Uruchamiam powtórzenie {run_id}/{num_runs}...")
         try:

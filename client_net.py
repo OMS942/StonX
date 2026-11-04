@@ -305,11 +305,13 @@ class StonXClient:
             message = protocol.pack_snapshot_req(request_id, udp_port, seq_list)
             send_time = time.monotonic_ns()
 
+            kind = "nack" if seq_list else "full"   # nack = uzupełnienie luk, full = okresowy snapshot
             with self.pending_lock:
                 self.pending_snapshots.append({
                     "id": request_id,
                     "ts_ns": send_time,
                     "timed_out": False,
+                    "kind": kind,
                 })
 
             if self.snap_transport == "tcp_sep":
@@ -321,7 +323,7 @@ class StonXClient:
 
             self.record_metric(
                 "send", "snapshot_req", request_id=request_id,
-                bytes_count=len(message)
+                bytes_count=len(message), detail=f"kind={kind};transport={self.snap_transport}"
             )
             self.log.info(
                 f"Snapshot request sent (request_id={request_id}, transport={self.snap_transport})"
@@ -438,16 +440,18 @@ class StonXClient:
 
         snapshot_rtt = ""
         late = False
+        kind = ""
         with self.pending_lock:
             for req in self.pending_snapshots:
                 if req["id"] == tid:
                     self.pending_snapshots.remove(req)
                     late = req["timed_out"]
+                    kind = req["kind"]
                     snapshot_rtt = (time.monotonic_ns() - req["ts_ns"]) / 1_000_000
                     break
 
         transfer_ms = (rx["last_ns"] - rx["first_ns"]) / 1_000_000
-        detail = (f"history_items={len(history)};chunks={rx['total']};dups={rx['dups']};"
+        detail = (f"history_items={len(history)};kind={kind};transport=rudp;chunks={rx['total']};dups={rx['dups']};"
                   f"dup_bytes={rx['dup_bytes']};acks={rx['acks']};ack_bytes={rx['ack_bytes']};"
                   f"transfer_ms={transfer_ms:.3f};parity_rx={rx['parity_rx']};parity_bytes={rx['parity_bytes']};"
                   f"fec_recovered={rx['fec_recovered']};fec_multi_loss={rx['fec_multi_loss']}")
@@ -533,16 +537,18 @@ class StonXClient:
                         snapshot_rtt = ""
                         request_id = ""
                         late = False
+                        kind = "login"          # snapshot bez żądania = wysłany po zalogowaniu
                         with self.pending_lock:
                             if self.pending_snapshots:
                                 request = self.pending_snapshots.popleft()
                                 request_id = request["id"]
                                 late = request["timed_out"]
+                                kind = request["kind"]
                                 snapshot_rtt = (
                                                        time.monotonic_ns() - request["ts_ns"]
                                                ) / 1_000_000
 
-                        detail = f"history_items={len(history)}"
+                        detail = f"history_items={len(history)};kind={kind};transport=tcp"
                         if late:
                             detail += ";late_after_timeout=true"
 

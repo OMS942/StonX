@@ -23,6 +23,8 @@ import time
 import psutil
 import argparse
 
+import rudp_metrics
+
 setLogLevel('info')
 
 # ============================================================
@@ -139,6 +141,36 @@ def start_network_batched(net, batch_size=25):
 
     if net.waitConn:
         net.waitConnected()
+# Warianty transmisji snapshotów (porównywane na tych samych parametrach sieci)
+VARIANTS = {
+    "A":  {"snap_transport": "tcp",     "cc": "",         "fec_k": 0},  # TCP, wspólne połączenie ze zleceniami
+    "A2": {"snap_transport": "tcp_sep", "cc": "",         "fec_k": 0},  # TCP, osobne połączenie (bez HOL)
+    "B":  {"snap_transport": "rudp",    "cc": "fixed:16", "fec_k": 0},  # RUDP, stałe okno
+    "C":  {"snap_transport": "rudp",    "cc": "aimd:4",   "fec_k": 0},  # RUDP, AIMD stratowe
+    "C2": {"snap_transport": "rudp",    "cc": "daimd:4",  "fec_k": 0},  # RUDP, AIMD opóźnieniowe
+    "D":  {"snap_transport": "rudp",    "cc": "daimd:4",  "fec_k": 8},  # C2 + FEC XOR
+}
+
+
+def resolve_variants(args):
+    """Zwraca (lista konfiguracji per klient, wspólne cc i fec_k serwera RUDP)."""
+    names = args.mix.split(",") if args.mix else [args.variant]
+    per_client = []
+    for name in names:
+        v = dict(VARIANTS[name], variant=name)
+        if v["snap_transport"] == "rudp":
+            if args.cc:
+                v["cc"] = args.cc
+            if args.fec_k is not None:
+                v["fec_k"] = args.fec_k
+        per_client.append(v)
+    rudp = {(v["cc"], v["fec_k"]) for v in per_client if v["snap_transport"] == "rudp"}
+    if len(rudp) > 1:
+        raise SystemExit(f"--mix: serwer obsługuje jedną konfigurację RUDP naraz, a jest {rudp}")
+    cc, fec_k = rudp.pop() if rudp else ("", 0)
+    return per_client, cc, fec_k
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Skrypt pojedynczego eksperymentu sieciowego")
 
@@ -150,6 +182,18 @@ def parse_args():
     parser.add_argument("--order_freq", type=float, default=0.1, help="Częstotliwosć zleceń")
     parser.add_argument("--snap_freq", type=float, default=5.0, help="Częstotliwość snapshotów")
     parser.add_argument("--repetition", type=int, default=1, help="Numer powtórzenia tego samego zestawu parametrów")
+
+    # Snapshoty / RUDP
+    parser.add_argument("--variant", choices=sorted(VARIANTS), default="A",
+                        help="Wariant transmisji snapshotów (A, A2, B, C, C2, D)")
+    parser.add_argument("--mix", type=str, default="",
+                        help="Warianty klientów na zmianę, np. 'A,C2' (eksperyment współistnienia)")
+    parser.add_argument("--cc", type=str, default="", help="Nadpisanie sterowania RUDP, np. fixed:64")
+    parser.add_argument("--fec-k", type=int, default=None, help="Nadpisanie K dla FEC (0 = wył.)")
+    parser.add_argument("--queue", type=int, default=100, help="max_queue_size łączy (pakiety)")
+    parser.add_argument("--snap-limit", type=int, default=10000,
+                        help="Ticki w snapshocie (20 B/tick): 1000~20KB, 10000~200KB, 50000~1MB")
+    parser.add_argument("--duration", type=float, default=TEST_DURATION, help="Czas testu (s)")
 
 
     # Parametry zapisu
@@ -791,7 +835,8 @@ def calculate_client_summary(events, test_duration):
 # ============================================================
 
 
-def write_metrics_csv(run_dir, config, client_summary, resource_summary, message_summary, interrupted=False):
+def write_metrics_csv(run_dir, config, client_summary, resource_summary, message_summary, interrupted=False,
+                      extra=None):
     """Jedna płaska linia = jeden kompletny eksperyment."""
 
     server = resource_summary.get("server", {})
@@ -808,6 +853,7 @@ def write_metrics_csv(run_dir, config, client_summary, resource_summary, message
         "delay": config["network"]["delay"],
         "delay_ms": delay_to_ms(config["network"]["delay"]),
         "loss_percent": config["network"]["loss"],
+        **config.get("snapshot", {}),
         "test_duration_s": config["test_duration"],
         **{
             k: v
@@ -856,6 +902,9 @@ def write_metrics_csv(run_dir, config, client_summary, resource_summary, message
         row[f"{prefix}_rtt_p95_ms"] = item.get("rtt_p95_ms")
         row[f"{prefix}_rtt_p99_ms"] = item.get("rtt_p99_ms")
 
+    # Snapshoty / RUDP / TCP: RTT per typ, czasy transferu, narzut, cwnd (rudp_metrics.py)
+    row.update(extra or {})
+
     output_path = run_dir / "metrics.csv"
 
     with open(
@@ -898,6 +947,19 @@ def main():
         "loss": args.loss,  # %
     }
 
+    global TEST_DURATION
+    TEST_DURATION = args.duration
+    QUEUE = args.queue
+    PER_CLIENT, RUDP_CC, RUDP_FEC_K = resolve_variants(args)
+    SNAPSHOT = {
+        "variant": args.mix.replace(",", "+") if args.mix else args.variant,
+        "snap_transport": "+".join(sorted({v["snap_transport"] for v in PER_CLIENT})),
+        "cc": RUDP_CC,
+        "fec_k": RUDP_FEC_K,
+        "queue_pkts": QUEUE,
+        "snap_limit": args.snap_limit,
+    }
+
     if hasattr(args, 'output_dir') and args.output_dir:
         run_dir = Path(args.output_dir)
         run_id = run_dir.name  # Jako run_id posłuży nazwa folderu (np. "run_1")
@@ -925,6 +987,7 @@ def main():
         "python": VENV_PYTHON,
         "client_params": CLIENT_PARAMS,
         "network": NETWORK,
+        "snapshot": SNAPSHOT,
         "test_duration": TEST_DURATION,
         "resource_sample_interval": RESOURCE_SAMPLE_INTERVAL,
         "client_request_timeout": CLIENT_REQUEST_TIMEOUT,
@@ -946,9 +1009,15 @@ def main():
     env["PYTHONUNBUFFERED"] = "1"
     # Serwer zapisuje swoje zdarzenia do katalogu bieżącego eksperymentu.
     env["STONX_RUN_DIR"] = str(run_dir)
+    env["STONX_CC"] = RUDP_CC or "aimd:4"
+    env["STONX_FEC_K"] = str(RUDP_FEC_K)
+    env["STONX_SNAP_LIMIT"] = str(args.snap_limit)
+    env["STONX_HISTORY_FILE"] = str(BASE_DIR / "output.json")   # gen_history.py
 
     net = None
     server_process = None
+    ss_process = None
+    tcp_snmp_start = ""
     client_processes = []
     open_logs = []
     monitor = None
@@ -998,7 +1067,7 @@ def main():
                 switch,
                 cls=TCLink,
                 **LINK_NETWORK,
-                max_queue_size = 1000,
+                max_queue_size=QUEUE,
             )
 
         net.addLink(
@@ -1006,7 +1075,7 @@ def main():
             switch,
             cls=TCLink,
             **LINK_NETWORK,
-            max_queue_size = 40,
+            max_queue_size=QUEUE,
         )
 
         # 2. Podpinamy fizyczny interfejs eth1 ZA POMOCĄ MININETA
@@ -1090,6 +1159,18 @@ def main():
             server_process,
         )
 
+        # Ślad TCP po stronie serwera (cwnd/srtt/retrans) co 50 ms + licznik retransmisji jądra
+        tcp_snmp_start = server.cmd("cat /proc/net/snmp")
+        ss_log = open(run_dir / "tcp_ss_raw.txt", "w", encoding="utf-8")
+        open_logs.append(ss_log)
+        ss_process = server.popen(
+            ["sh", "-c",
+             'while :; do echo "T $(date +%s%N)"; '
+             "ss -tinH state established '( sport = :5001 )'; sleep 0.05; done"],
+            stdout=ss_log,
+            stderr=subprocess.DEVNULL,
+        )
+
         time.sleep(2)
 
         # ----------------------------------------------------
@@ -1126,6 +1207,8 @@ def main():
                 str(metrics_file),
                 "--request-timeout",
                 str(CLIENT_REQUEST_TIMEOUT),
+                "--snap-transport",
+                PER_CLIENT[(int(client.name[1:]) - 1) % len(PER_CLIENT)]["snap_transport"],
             ]
 
             info(
@@ -1224,6 +1307,14 @@ def main():
                 f"h{i}",
             )
 
+        try:
+            tcp_retrans = (rudp_metrics.tcp_retrans_segs(server.cmd("cat /proc/net/snmp"))
+                           - rudp_metrics.tcp_retrans_segs(tcp_snmp_start))
+        except Exception:
+            tcp_retrans = None
+        if ss_process is not None:
+            terminate_process(ss_process, "ss")
+
         terminate_process(
             server_process,
             "server",
@@ -1321,6 +1412,10 @@ def main():
                 resources,
                 message_summary,
                 interrupted=interrupted,
+                extra={
+                    **rudp_metrics.run_summary(run_dir, events),
+                    "server_tcp_retrans_segs": tcp_retrans,
+                },
             )
         except Exception as e:
             info(

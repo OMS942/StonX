@@ -68,6 +68,13 @@ CONFIG_COLS = [
     "loss_percent",
     "order_freq_s",
     "snap_freq_s",
+    # warianty snapshotów (RUDP-metrics); w starszych wynikach brak -> pomijane
+    "variant",
+    "snap_transport",
+    "cc",
+    "fec_k",
+    "queue_pkts",
+    "snap_limit",
 ]
 
 # Metryki, które nas interesują na wykresach porównawczych.
@@ -87,6 +94,28 @@ METRICS = [
     ("clients_cpu_avg_percent", "CPU klienta (śr., na klienta)", "%"),
     ("server_ram_avg_bytes", "RAM serwera (śr.)", "B"),
     ("clients_ram_avg_bytes", "RAM klienta (śr., na klienta)", "B"),
+    # RTT per typ (rtt_* wyżej miesza zlecenia, snapshoty, login i discovery)
+    ("order_rtt_p50_ms", "RTT zleceń (p50)", "ms"),
+    ("order_rtt_p95_ms", "RTT zleceń (p95)", "ms"),
+    ("order_rtt_p99_ms", "RTT zleceń (p99)", "ms"),
+    ("order_timeouts", "Timeouty zleceń", "szt."),
+    # snapshoty
+    ("snap_rtt_p50_ms", "Czas pobrania snapshotu (p50)", "ms"),
+    ("snap_rtt_p95_ms", "Czas pobrania snapshotu (p95)", "ms"),
+    ("snap_goodput_mbps_mean", "Goodput snapshotu", "Mb/s"),
+    ("snap_full_completed", "Pobrane snapshoty", "szt."),
+    ("snap_full_timeouts", "Timeouty snapshotów", "szt."),
+    # RUDP: retransmisje, sterowanie, narzut
+    ("rudp_retx", "Retransmisje RUDP", "szt."),
+    ("rudp_timeouts", "Timeouty RTO (RUDP)", "szt."),
+    ("server_tcp_retrans_segs", "Retransmisje TCP (jądro)", "szt."),
+    ("fec_recovered", "Chunki odtworzone z FEC", "szt."),
+    ("cwnd_mean", "Średnie okno RUDP", "chunki"),
+    ("tcp_cwnd_mean", "Średnie okno TCP", "MSS"),
+    ("overhead_retx", "Narzut retransmisji", "×payload"),
+    ("overhead_ack", "Narzut ACK", "×payload"),
+    ("overhead_fec", "Narzut FEC", "×payload"),
+    ("overhead_total", "Narzut całkowity RUDP", "×payload"),
 ]
 
 PRETTY_CONFIG = {
@@ -96,6 +125,12 @@ PRETTY_CONFIG = {
     "loss_percent": "utrata pakietów (%)",
     "order_freq_s": "częst. zleceń (s)",
     "snap_freq_s": "częst. snapshotów (s)",
+    "variant": "wariant",
+    "snap_transport": "transport snapshotu",
+    "cc": "sterowanie oknem",
+    "fec_k": "FEC K",
+    "queue_pkts": "kolejka (pakiety)",
+    "snap_limit": "rozmiar snapshotu (ticki)",
 }
 
 

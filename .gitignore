@@ -10,3 +10,7 @@ report/
 *.7z
 output.json
 dane.json
+results/
+results_rudp/
+*.png
+tcp_ss_raw.txt
