@@ -596,6 +596,18 @@ def client_handle(conn, addr):
                     *engine.get_snapshot(authenticated_user, seq_list)
                 )[5:]
 
+                if udp_port == 0:   # warianty A / A': odpowiedź po TCP na tym połączeniu
+                    send_tcp(
+                        conn,
+                        protocol._pack_message(protocol.MSG_SNAPSHOT, snap_payload),
+                        msg_type=protocol.MSG_SNAPSHOT,
+                        peer=peer,
+                        user=authenticated_user,
+                        sequence=request_id,
+                        processing_ms=(time.monotonic_ns() - started) / 1_000_000.0,
+                    )
+                    continue
+
                 ip = conn.getpeername()[0]
                 threading.Thread(
                     target=rudp_transfer,

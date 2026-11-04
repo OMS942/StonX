@@ -4,6 +4,11 @@ import math
 import random
 import protocol
 import json
+import os
+
+# Liczba ticków w okresowym snapshocie (20 B/tick): 1000 ~ 20 KB, 10000 ~ 200 KB, 50000 ~ 1 MB
+SNAP_LIMIT = int(os.environ.get("STONX_SNAP_LIMIT", "10000"))
+HISTORY_FILE = os.environ.get("STONX_HISTORY_FILE", "output.json")
 
 class ExchangeEngine:
     def __init__(self):
@@ -24,11 +29,15 @@ class ExchangeEngine:
 
         self.static_history = []
 
-        with open("output.json", "r", encoding="utf-8") as plik:
-            self.history = json.load(plik)
+        try:
+            with open(HISTORY_FILE, "r", encoding="utf-8") as plik:
+                self.history = json.load(plik)
+        except FileNotFoundError:
+            self.history = []   # gen_history.py tworzy plik z historią
 
-        last_row = self.history[-1]
-        self.seq = last_row[2]
+        if self.history:
+            self.seq = self.history[-1][2]
+            self.current_price["StonX"] = self.history[-1][1]
 
         self.accounts = {
             "admin": {"nick": "TEST", "password": "admin", "balance": 10000000.0,
@@ -99,7 +108,8 @@ class ExchangeEngine:
                 else:
                     return False, ticker, -current_amount, current_avg_price, user_account["balance"]
 
-    def get_snapshot(self, user, missing_seqs=None, limit=10000):
+    def get_snapshot(self, user, missing_seqs=None, limit=None):
+        limit = SNAP_LIMIT if limit is None else limit
         with self.lock:
             if missing_seqs:
                 requested_history = []

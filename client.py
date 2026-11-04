@@ -180,6 +180,8 @@ if __name__ == "__main__":
     parser.add_argument("--client-id", type=str, default="unknown", help="ID klienta.")
     parser.add_argument("--metrics-file", type=str, default=None, help="Plik CSV z metrykami.")
     parser.add_argument("--request-timeout", type=float, default=5.0, help="Timeout.")
+    parser.add_argument("--snap-transport", choices=StonXClient.SNAP_TRANSPORTS, default="rudp",
+                        help="Transport snapshotów: tcp (A), tcp_sep (A'), rudp (B/C/C'/D).")
 
     args = parser.parse_args()
 
@@ -189,6 +191,7 @@ if __name__ == "__main__":
         client_id=args.client_id,
         metrics_file=args.metrics_file,
         request_timeout=args.request_timeout,
+        snap_transport=args.snap_transport,
     )
     client_state = ClientState()
     app_cli = FastAppCLI(client, client_state, args)

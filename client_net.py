@@ -30,7 +30,14 @@ def create_logger(name):
 
 
 class StonXClient:
-    def __init__(self, client_id="unknown", metrics_file=None, request_timeout=5.0):
+    SNAP_TRANSPORTS = ("tcp", "tcp_sep", "rudp")
+
+    def __init__(self, client_id="unknown", metrics_file=None, request_timeout=5.0, snap_transport="rudp"):
+        # tcp     - snapshot na tym samym połączeniu TCP co zlecenia (wariant A)
+        # tcp_sep - snapshot na osobnym połączeniu TCP (wariant A', bez head-of-line blocking)
+        # rudp    - snapshot przez UDP (snapshot_udp.py, warianty B/C/C'/D)
+        assert snap_transport in self.SNAP_TRANSPORTS, snap_transport
+        self.snap_transport = snap_transport
         self.client_id = client_id
         self.request_timeout = request_timeout
         self.log = create_logger(f"StonXClient.{client_id}")
@@ -66,6 +73,8 @@ class StonXClient:
         self.sock_UDP_feed.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
 
         self.sock_TCP = None
+        self.sock_TCP_snap = None
+        self.tcp_snap_send_lock = threading.Lock()
         self.tcp_send_lock = threading.Lock()
 
         self.next_order_id = 1
@@ -242,10 +251,24 @@ class StonXClient:
                 target=self.tcp_loop, daemon=True
             ).start()
 
+            if self.snap_transport == "tcp_sep":
+                self._connect_snapshot_channel(ip, port, login, password)
+
         except Exception:
             self.is_connected = False
             self.log.exception("Connection error")
             self.record_metric("connection_error", "tcp")
+
+    def _connect_snapshot_channel(self, ip, port, login, password):
+        """Drugie połączenie TCP tylko dla snapshotów (wariant A')."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.connect((ip, port))
+        message = protocol.pack_login_req(login, password)
+        sock.sendall(message)
+        self.sock_TCP_snap = sock
+        self.record_metric("send", "login_req_snap_channel", bytes_count=len(message))
+        threading.Thread(target=self.tcp_loop, args=(sock, True), daemon=True).start()
 
     def place_order(self, order_type, ticker, amount):
         try:
@@ -278,7 +301,8 @@ class StonXClient:
         try:
             request_id = self.next_snapshot_id
             self.next_snapshot_id += 1
-            message = protocol.pack_snapshot_req(request_id, self.snap_port, seq_list)
+            udp_port = self.snap_port if self.snap_transport == "rudp" else 0   # 0 = odpowiedź po TCP
+            message = protocol.pack_snapshot_req(request_id, udp_port, seq_list)
             send_time = time.monotonic_ns()
 
             with self.pending_lock:
@@ -288,15 +312,19 @@ class StonXClient:
                     "timed_out": False,
                 })
 
-            with self.tcp_send_lock:
-                self.sock_TCP.sendall(message)
+            if self.snap_transport == "tcp_sep":
+                with self.tcp_snap_send_lock:
+                    self.sock_TCP_snap.sendall(message)
+            else:
+                with self.tcp_send_lock:
+                    self.sock_TCP.sendall(message)
 
             self.record_metric(
                 "send", "snapshot_req", request_id=request_id,
                 bytes_count=len(message)
             )
             self.log.info(
-                f"Snapshot request sent via TCP (request_id={request_id})"
+                f"Snapshot request sent (request_id={request_id}, transport={self.snap_transport})"
             )
         except Exception:
             self.log.exception("Failed to get snapshot")
@@ -384,11 +412,14 @@ class StonXClient:
                            bytes_count=rx["bytes"], rtt_ms=snapshot_rtt, detail=detail)
         self.signals.snapshot.emit(history, balance, stocks)
 
-    def tcp_loop(self):
+    def tcp_loop(self, sock=None, aux=False):
+        # aux=True: kanał snapshotów (tcp_sep) - pomijamy odpowiedź logowania i snapshot wysyłany po loginie
+        sock = sock or self.sock_TCP
+        skip_login_snapshot = aux
         buffer = bytearray()
         try:
             while self.running:
-                chunk = self.sock_TCP.recv(65536)  # Pobieramy paczkę z sieci
+                chunk = sock.recv(65536)  # Pobieramy paczkę z sieci
                 if not chunk:
                     break
                 buffer.extend(chunk)
@@ -408,6 +439,13 @@ class StonXClient:
                     offset += total_len  # Przesuwamy wskaźnik
 
                     total_bytes = total_len
+
+                    if aux and m_type == protocol.MSG_RESPONSE:
+                        self.record_metric("receive", "login_resp_snap_channel", bytes_count=total_bytes)
+                        continue
+                    if aux and skip_login_snapshot and m_type == protocol.MSG_SNAPSHOT:
+                        skip_login_snapshot = False
+                        continue
 
                     if m_type == protocol.MSG_RESPONSE:
                         state, code = protocol.unpack_response(payload)
@@ -532,7 +570,8 @@ class StonXClient:
                 self.log.exception("TCP Error")
                 self.record_metric("tcp_error", "tcp")
         finally:
-            self.is_connected = False
+            if not aux:
+                self.is_connected = False
 
     def timeout_loop(self):
         while self.running:
@@ -578,7 +617,8 @@ class StonXClient:
             self.sock_UDP_disc,
             self.sock_UDP_feed,
             self.sock_TCP,
-            self.sock_UDP_snap
+            self.sock_TCP_snap,
+            self.sock_UDP_snap,
         ):
             if sock is None:
                 continue
