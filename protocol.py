@@ -15,6 +15,7 @@ MSG_ERROR = 10
 MSG_RESPONSE = 11
 MSG_SNAP_DATA = 14   # wolne numery
 MSG_SNAP_ACK = 15
+MSG_SNAP_PARITY = 16  # FEC XOR dla bloku chunków snapshotu
 
 
 # Order types & Statuses
@@ -162,12 +163,39 @@ def unpack_snap_data(payload):
     return tid, idx, total, payload[SNAP_HDR.size:]
 
 
-def pack_snap_ack(tid, idx):
-    return _pack_message(MSG_SNAP_ACK, struct.pack("!IH", tid, idx))
+ACK_FEC_RECOVERED = 1   # flaga: chunk odtworzony z parity (nadawca nie bierze próbki RTT)
+
+
+def pack_snap_ack(tid, idx, flags=0):
+    return _pack_message(MSG_SNAP_ACK, struct.pack("!IHB", tid, idx, flags))
 
 
 def unpack_snap_ack(payload):
-    return struct.unpack("!IH", payload[:6])
+    tid, idx = struct.unpack_from("!IH", payload, 0)
+    flags = payload[6] if len(payload) > 6 else 0
+    return tid, idx, flags
+
+
+SNAP_PARITY_HDR = struct.Struct("!IHHHH")   # transfer_id, block_start, k, total, last_len
+
+
+def xor_chunks(chunks, size=None):
+    """XOR chunków dopełnionych zerami do wspólnej długości."""
+    size = size or max(len(c) for c in chunks)
+    acc = bytearray(size)
+    for c in chunks:
+        for i, b in enumerate(c):
+            acc[i] ^= b
+    return bytes(acc)
+
+
+def pack_snap_parity(tid, block_start, k, total, last_len, parity):
+    return _pack_message(MSG_SNAP_PARITY, SNAP_PARITY_HDR.pack(tid, block_start, k, total, last_len) + parity)
+
+
+def unpack_snap_parity(payload):
+    tid, start, k, total, last_len = SNAP_PARITY_HDR.unpack_from(payload, 0)
+    return tid, start, k, total, last_len, payload[SNAP_PARITY_HDR.size:]
 
 
 def pack_snapshot(price_history, balance, stocks):

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import protocol
 import snapshot_udp
+import server_core
 from server_core import ExchangeEngine
 
 
@@ -89,7 +90,12 @@ server_metrics = {
     'rudp_retx_bytes': 0,
     'rudp_ack_bytes': 0,
     'rudp_transfer_ms_total': 0.0,
+    'rudp_parity_sent': 0,
+    'rudp_parity_bytes': 0,
+    'rudp_fec_acks': 0,
     'rudp_cc': snapshot_udp.CC_SPEC,
+    'rudp_fec_k': snapshot_udp.FEC_K,
+    'snap_limit': server_core.SNAP_LIMIT,
 }
 
 message_stats = {}
@@ -447,6 +453,9 @@ def rudp_transfer(ip, udp_port, request_id, snap_payload, user):
         m['rudp_retx_bytes'] += st['retx_bytes']
         m['rudp_ack_bytes'] += st['ack_bytes']
         m['rudp_transfer_ms_total'] += st.get('ms', 0.0)
+        m['rudp_parity_sent'] += st['parity_sent']
+        m['rudp_parity_bytes'] += st['parity_bytes']
+        m['rudp_fec_acks'] += st['fec_acks']
 
 
 # ============================================================

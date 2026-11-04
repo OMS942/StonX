@@ -92,6 +92,7 @@ class DelayAIMD(AIMD):
 
 CC_SPEC = os.environ.get("STONX_CC", "aimd:4")
 MIN_RTO = _env_f("STONX_MIN_RTO", 0.2)
+FEC_K = int(os.environ.get("STONX_FEC_K", "0"))   # 0 = bez FEC; K = 1 parity na K chunków danych
 MAX_RTO = 1.0
 SNAP_RX_TTL = 10.0
 
@@ -152,7 +153,18 @@ def _noop(**_kw):
     pass
 
 
-def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None, on_event=_noop):
+def _parity_msgs(tid, parts, k):
+    """block_start -> datagram parity; wysyłany po pierwszej transmisji ostatniego chunka bloku."""
+    total, last_len = len(parts), len(parts[-1])
+    out = {}
+    for start in range(0, total, k):
+        block = parts[start:start + k]
+        out[start + len(block) - 1] = protocol.pack_snap_parity(
+            tid, start, len(block), total, last_len, protocol.xor_chunks(block, protocol.SNAP_CHUNK))
+    return out
+
+
+def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None, on_event=_noop, fec_k=None):
     """on_event(direction, msg_type, size, sequence) - callback do logu zdarzeń serwera."""
     srtt = getattr(cc, "srtt", None)
     rttvar = getattr(cc, "rttvar", None)
@@ -162,6 +174,8 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
     parts = [payload[i:i + chunk] for i in range(0, len(payload), chunk)] or [b""]
     total = len(parts)
     msgs = [protocol.pack_snap_data(tid, i, total, p) for i, p in enumerate(parts)]
+    fec_k = FEC_K if fec_k is None else fec_k
+    parity = _parity_msgs(tid, parts, fec_k) if fec_k > 0 and total > 1 else {}
 
     sock = _make_socket()
     sock.connect((ip, port))
@@ -173,7 +187,8 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
     last_loss = 0.0
     stats = {"parts": total, "bytes": len(payload), "sent": 0, "retx": 0,
              "timeouts": 0, "fast_retx": 0, "losses": 0,
-             "data_bytes": 0, "retx_bytes": 0, "ack_bytes": 0, "acks": 0, "ok": False}
+             "data_bytes": 0, "retx_bytes": 0, "ack_bytes": 0, "acks": 0,
+             "parity_sent": 0, "parity_bytes": 0, "fec_acks": 0, "ok": False}
     t0 = time.monotonic()
 
     def mark(event):
@@ -223,6 +238,13 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
             while next_idx < total and len(inflight) < cc.window():
                 send(next_idx, False)
                 inflight[next_idx] = [time.monotonic(), 0, 0, tx_no]
+                pmsg = parity.get(next_idx)
+                if pmsg is not None:        # parity poza oknem, bez potwierdzeń i retransmisji
+                    sock.send(pmsg)
+                    stats["parity_sent"] += 1
+                    stats["parity_bytes"] += len(pmsg)
+                    on_event(direction="TX", msg_type=protocol.MSG_SNAP_PARITY, size=len(pmsg),
+                             sequence=next_idx)
                 next_idx += 1
 
             # 3. ACK
@@ -240,7 +262,7 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
             m_type, _ = protocol.unpack_header(data[:5])
             if m_type != protocol.MSG_SNAP_ACK:
                 continue
-            a_tid, idx = protocol.unpack_snap_ack(data[5:])
+            a_tid, idx, flags = protocol.unpack_snap_ack(data[5:])
             stats["acks"] += 1
             stats["ack_bytes"] += len(data)
             on_event(direction="RX", msg_type=protocol.MSG_SNAP_ACK, size=len(data), sequence=idx)
@@ -250,7 +272,9 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
 
             acked += 1
             rtt = None
-            if st[1] == 0:                  # Karn: RTT tylko z nieretransmitowanych
+            if flags & protocol.ACK_FEC_RECOVERED:
+                stats["fec_acks"] += 1
+            elif st[1] == 0:                # Karn: RTT tylko z nieretransmitowanych (i nie z FEC)
                 rtt = time.monotonic() - st[0]
                 if srtt is None:
                     srtt, rttvar = rtt, rtt / 2
@@ -265,7 +289,9 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
             # starszej = starsza zginęła (bez warunku czasu retx byłby powtarzany fałszywie)
             now = time.monotonic()
             for j, sj in list(inflight.items()):
-                if j < idx and st[3] > sj[3]:
+                # z FEC liczymy tylko ACK-i spoza bloku j (parity bloku idzie zaraz po jego końcu),
+                # inaczej fast retx wyprzedza odtworzenie z XOR i FEC jest tylko narzutem
+                if j < idx and st[3] > sj[3] and (not parity or idx >= (j // fec_k + 1) * fec_k):
                     sj[2] += 1
                     if sj[2] == 3:
                         retransmit(j, sj, now, "fast_retx")

@@ -342,6 +342,47 @@ class StonXClient:
                                bytes_count=rx["bytes"],
                                detail=f"chunks={len(rx['parts'])}/{rx['total']}")
 
+    def _snap_rx_get(self, tid, total):
+        now = time.monotonic_ns()
+        rx = self.snap_rx.get(tid)
+        if rx is None:
+            rx = self.snap_rx[tid] = {
+                "total": total, "parts": {}, "bytes": 0, "first_ns": now, "last_ns": now,
+                "dups": 0, "dup_bytes": 0, "acks": 0, "ack_bytes": 0,
+                "parity": {}, "parity_rx": 0, "parity_bytes": 0, "fec_recovered": 0, "fec_multi_loss": 0,
+            }
+        rx["last_ns"] = now
+        return rx
+
+    def _send_snap_ack(self, rx, tid, idx, addr, flags=0):
+        ack = protocol.pack_snap_ack(tid, idx, flags)
+        self.sock_UDP_snap.sendto(ack, addr)
+        rx["acks"] += 1
+        rx["ack_bytes"] += len(ack)
+
+    def _try_fec(self, rx, tid, start, addr):
+        """XOR: odtwarza chunk, gdy w bloku brakuje dokładnie jednego."""
+        k, last_len, par = rx["parity"][start]
+        missing = [i for i in range(start, start + k) if i not in rx["parts"]]
+        if len(missing) == 1:
+            idx = missing[0]
+            data = protocol.xor_chunks([par] + [rx["parts"][i] for i in range(start, start + k) if i != idx],
+                                       protocol.SNAP_CHUNK)
+            rx["parts"][idx] = data[:last_len] if idx == rx["total"] - 1 else data
+            rx["fec_recovered"] += 1
+            self._send_snap_ack(rx, tid, idx, addr, protocol.ACK_FEC_RECOVERED)
+            self.record_metric("fec_recovered", "snap_data", request_id=tid, sequence=idx)
+        if len(missing) <= 1:
+            del rx["parity"][start]
+        return len(missing)
+
+    def _snap_complete(self, tid, rx):
+        if len(rx["parts"]) == rx["total"]:
+            del self.snap_rx[tid]
+            self.snap_done.append(tid)
+            full = b"".join(rx["parts"][i] for i in range(rx["total"]))
+            self._on_snapshot(tid, full, rx)
+
     def snap_loop(self):
         last_purge = time.monotonic()
         while self.running:
@@ -357,36 +398,40 @@ class StonXClient:
             if len(data) < 5:
                 continue
             m_type, m_len = protocol.unpack_header(data[:5])
+
+            if m_type == protocol.MSG_SNAP_PARITY:
+                tid, start, k, total, last_len, par = protocol.unpack_snap_parity(data[5:5 + m_len])
+                if tid in self.snap_done:
+                    continue
+                rx = self._snap_rx_get(tid, total)
+                rx["parity_rx"] += 1
+                rx["parity_bytes"] += len(data)
+                rx["parity"][start] = (k, last_len, par)
+                if self._try_fec(rx, tid, start, addr) > 1:
+                    rx["fec_multi_loss"] += 1      # >1 strata w bloku - XOR nie wystarczy, czekamy na retx
+                self._snap_complete(tid, rx)
+                continue
+
             if m_type != protocol.MSG_SNAP_DATA:
                 continue
             tid, idx, total, chunk = protocol.unpack_snap_data(data[5:5 + m_len])
 
-            ack = protocol.pack_snap_ack(tid, idx)
-            self.sock_UDP_snap.sendto(ack, addr)
-
             if tid in self.snap_done:   # spóźniony duplikat (ACK zgubiony / retx po komplecie)
+                self.sock_UDP_snap.sendto(protocol.pack_snap_ack(tid, idx), addr)
                 self.record_metric("snap_dup_late", "snap_data", request_id=tid, sequence=idx,
                                    bytes_count=len(data))
                 continue
-            now = time.monotonic_ns()
-            rx = self.snap_rx.setdefault(tid, {"total": total, "parts": {}, "bytes": 0,
-                                               "first_ns": now, "last_ns": now, "dups": 0,
-                                               "dup_bytes": 0, "acks": 0, "ack_bytes": 0})
-            rx["last_ns"] = now
-            rx["acks"] += 1
-            rx["ack_bytes"] += len(ack)
+            rx = self._snap_rx_get(tid, total)
+            self._send_snap_ack(rx, tid, idx, addr)
             if idx in rx["parts"]:
                 rx["dups"] += 1
                 rx["dup_bytes"] += len(data)
                 continue
             rx["parts"][idx] = chunk
             rx["bytes"] += len(data)
-
-            if len(rx["parts"]) == rx["total"]:
-                del self.snap_rx[tid]
-                self.snap_done.append(tid)
-                full = b"".join(rx["parts"][i] for i in range(rx["total"]))
-                self._on_snapshot(tid, full, rx)
+            for start in [st for st, (k, _, _) in rx["parity"].items() if st <= idx < st + k]:
+                self._try_fec(rx, tid, start, addr)
+            self._snap_complete(tid, rx)
 
     def _on_snapshot(self, tid, payload, rx):
         history, balance, stocks = protocol.unpack_snapshot(payload)
@@ -404,7 +449,8 @@ class StonXClient:
         transfer_ms = (rx["last_ns"] - rx["first_ns"]) / 1_000_000
         detail = (f"history_items={len(history)};chunks={rx['total']};dups={rx['dups']};"
                   f"dup_bytes={rx['dup_bytes']};acks={rx['acks']};ack_bytes={rx['ack_bytes']};"
-                  f"transfer_ms={transfer_ms:.3f}")
+                  f"transfer_ms={transfer_ms:.3f};parity_rx={rx['parity_rx']};parity_bytes={rx['parity_bytes']};"
+                  f"fec_recovered={rx['fec_recovered']};fec_multi_loss={rx['fec_multi_loss']}")
         if late:
             detail += ";late_after_timeout=true"
         last_seq = max((item[2] for item in history), default="")
