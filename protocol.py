@@ -13,6 +13,9 @@ MSG_DISCOVERY_REQ = 8
 MSG_DISCOVERY_RESP = 9
 MSG_ERROR = 10
 MSG_RESPONSE = 11
+MSG_SNAP_DATA = 14   # wolne numery
+MSG_SNAP_ACK = 15
+
 
 # Order types & Statuses
 BUY_ORDER = 0
@@ -132,26 +135,40 @@ def unpack_response(data):
     return ST_RESPONSE.unpack(data)
 
 
-def pack_snapshot_req(seq_list=None):
-    if seq_list is None:
-        seq_list = []
+SNAP_MAX_DGRAM = 1200
+SNAP_HDR = struct.Struct("!IHH")                       # transfer_id, idx, total
+SNAP_CHUNK = SNAP_MAX_DGRAM - 5 - SNAP_HDR.size        # 1187
 
+
+def pack_snapshot_req(request_id, udp_port, seq_list=None):
+    seq_list = seq_list or []
     count = len(seq_list)
-
-    fmt = f"!H{count}I"
-
-    payload = struct.pack(fmt, count, *seq_list)
+    payload = struct.pack(f"!IHH{count}I", request_id, udp_port, count, *seq_list)
     return _pack_message(MSG_SNAPSHOT_REQ, payload)
 
 
 def unpack_snapshot_req(data):
-    (count,) = struct.unpack("!H", data[:2])
+    request_id, udp_port, count = struct.unpack_from("!IHH", data, 0)
+    seq_list = list(struct.unpack_from(f"!{count}I", data, 8)) if count else []
+    return request_id, udp_port, seq_list
 
-    seq_list = []
-    if count > 0:
-        seq_list = list(struct.unpack(f"!{count}I", data[2:]))
 
-    return seq_list
+def pack_snap_data(tid, idx, total, chunk):
+    return _pack_message(MSG_SNAP_DATA, SNAP_HDR.pack(tid, idx, total) + chunk)
+
+
+def unpack_snap_data(payload):
+    tid, idx, total = SNAP_HDR.unpack_from(payload, 0)
+    return tid, idx, total, payload[SNAP_HDR.size:]
+
+
+def pack_snap_ack(tid, idx):
+    return _pack_message(MSG_SNAP_ACK, struct.pack("!IH", tid, idx))
+
+
+def unpack_snap_ack(payload):
+    return struct.unpack("!IH", payload[:6])
+
 
 def pack_snapshot(price_history, balance, stocks):
     payload = bytearray()

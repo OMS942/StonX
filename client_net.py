@@ -54,6 +54,13 @@ class StonXClient:
         self.sock_UDP_feed.bind(("", PORT))  # Tutaj bindowanie do 5000 jest potrzebne dla Feedu!
         self.sock_UDP_feed.settimeout(0.1)
 
+        self.sock_UDP_snap = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock_UDP_snap.bind(("", 0))
+        self.sock_UDP_snap.settimeout(0.1)
+        self.snap_port = self.sock_UDP_snap.getsockname()[1]
+        self.snap_rx = {}  # tid -> {"total", "parts", "bytes"}
+        self.snap_done = deque(maxlen=256)  # żeby spóźnione duplikaty nie tworzyły nowego transferu
+
         group = socket.inet_aton(MCAST_GRP)
         mreq = struct.pack("4sL", group, socket.INADDR_ANY)
         self.sock_UDP_feed.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
@@ -166,6 +173,10 @@ class StonXClient:
             target=self.udp_loop, daemon=True
         ).start()
 
+        threading.Thread(
+            target=self.snap_loop, daemon=True
+        ).start()
+
     def udp_loop(self):
         while self.running:
             try:
@@ -265,9 +276,9 @@ class StonXClient:
 
     def get_snapshot(self, seq_list):
         try:
-            message = protocol.pack_snapshot_req(seq_list)
             request_id = self.next_snapshot_id
             self.next_snapshot_id += 1
+            message = protocol.pack_snapshot_req(request_id, self.snap_port, seq_list)
             send_time = time.monotonic_ns()
 
             with self.pending_lock:
@@ -290,6 +301,57 @@ class StonXClient:
         except Exception:
             self.log.exception("Failed to get snapshot")
             self.record_metric("send_error", "snapshot_req")
+
+    def snap_loop(self):
+        while self.running:
+            try:
+                data, addr = self.sock_UDP_snap.recvfrom(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if len(data) < 5:
+                continue
+            m_type, m_len = protocol.unpack_header(data[:5])
+            if m_type != protocol.MSG_SNAP_DATA:
+                continue
+            tid, idx, total, chunk = protocol.unpack_snap_data(data[5:5 + m_len])
+
+            self.sock_UDP_snap.sendto(protocol.pack_snap_ack(tid, idx), addr)
+
+            if tid in self.snap_done:
+                continue
+            rx = self.snap_rx.setdefault(tid, {"total": total, "parts": {}, "bytes": 0})
+            if idx in rx["parts"]:
+                continue
+            rx["parts"][idx] = chunk
+            rx["bytes"] += len(data)
+
+            if len(rx["parts"]) == rx["total"]:
+                del self.snap_rx[tid]
+                self.snap_done.append(tid)
+                full = b"".join(rx["parts"][i] for i in range(rx["total"]))
+                self._on_snapshot(tid, full, rx["bytes"])
+
+    def _on_snapshot(self, tid, payload, total_bytes):
+        history, balance, stocks = protocol.unpack_snapshot(payload)
+
+        snapshot_rtt = ""
+        late = False
+        with self.pending_lock:
+            for req in self.pending_snapshots:
+                if req["id"] == tid:
+                    self.pending_snapshots.remove(req)
+                    late = req["timed_out"]
+                    snapshot_rtt = (time.monotonic_ns() - req["ts_ns"]) / 1_000_000
+                    break
+
+        detail = f"history_items={len(history)}"
+        if late:
+            detail += ";late_after_timeout=true"
+        self.record_metric("receive", "snapshot_resp", request_id=tid,
+                           bytes_count=total_bytes, rtt_ms=snapshot_rtt, detail=detail)
+        self.signals.snapshot.emit(history, balance, stocks)
 
     def tcp_loop(self):
         buffer = bytearray()
@@ -485,6 +547,7 @@ class StonXClient:
             self.sock_UDP_disc,
             self.sock_UDP_feed,
             self.sock_TCP,
+            self.sock_UDP_snap
         ):
             if sock is None:
                 continue

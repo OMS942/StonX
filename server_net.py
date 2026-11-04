@@ -13,6 +13,7 @@ import queue
 from pathlib import Path
 
 import protocol
+import snapshot_udp
 from server_core import ExchangeEngine
 
 
@@ -560,24 +561,17 @@ def client_handle(conn, addr):
                     )
                     continue
 
-                seq_list = protocol.unpack_snapshot_req(payload)
-
-                snapshot = protocol.pack_snapshot(
+                request_id, udp_port, seq_list = protocol.unpack_snapshot_req(payload)
+                snap_payload = protocol.pack_snapshot(
                     *engine.get_snapshot(authenticated_user, seq_list)
-                )
+                )[5:]
 
-                processing_ms = (
-                    time.monotonic_ns() - started
-                ) / 1_000_000.0
-
-                send_tcp(
-                    conn,
-                    snapshot,
-                    msg_type=protocol.MSG_SNAPSHOT,
-                    peer=peer,
-                    user=authenticated_user,
-                    processing_ms=processing_ms,
-                )
+                ip = conn.getpeername()[0]
+                threading.Thread(
+                    target=snapshot_udp.run,
+                    args=(ip, udp_port, request_id, snap_payload, snapshot_udp.cc_for(ip)),
+                    daemon=True,
+                ).start()
 
     except Exception:
         if engine.running:

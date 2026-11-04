@@ -99,7 +99,7 @@ class ExchangeEngine:
                 else:
                     return False, ticker, -current_amount, current_avg_price, user_account["balance"]
 
-    def get_snapshot(self, user, missing_seqs=None, limit=1000):
+    def get_snapshot(self, user, missing_seqs=None, limit=10000):
         with self.lock:
             if missing_seqs:
                 requested_history = []
