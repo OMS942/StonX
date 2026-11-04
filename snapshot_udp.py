@@ -1,57 +1,140 @@
+"""RUDP: niezawodny transfer snapshotu przez UDP (chunki + ACK per chunk + Selective Repeat).
+
+Sterowanie oknem (env STONX_CC):
+  fixed:N  - stałe okno N chunków (wariant B)
+  aimd:N   - AIMD stratowe, start N (wariant C, zachowanie zbliżone do TCP Reno)
+  daimd:N  - AIMD opóźnieniowe, start N (wariant C'): spadek x beta, gdy RTT rośnie
+             powyżej min_rtt*(1+alpha)+floor; losowe straty (fast retx) nie zmniejszają okna.
+"""
+import csv
 import os
 import socket
+import threading
 import time
+from pathlib import Path
 
 import protocol
 
 
+def _env_f(name, default):
+    return float(os.environ.get(name, default))
+
+
+MAX_W = _env_f("STONX_CC_MAXW", 64)
+
+
 class FixedWindow:
+    kind = "fixed"
+
     def __init__(self, size=16):
         self.size = size
         self.cwnd = float(size)
+        self.lock = threading.Lock()
 
     def window(self):
         return self.size
 
-    def on_ack(self):
+    def on_ack(self, rtt=None):
         pass
 
-    def on_loss(self):
+    def on_loss(self, reason):
         pass
 
 
 class AIMD:
-    def __init__(self, init=4.0, min_w=1.0, max_w=64.0, beta=0.5):
+    kind = "aimd"
+
+    def __init__(self, init=4.0, min_w=1.0, max_w=MAX_W, beta=0.5):
         self.cwnd, self.min_w, self.max_w, self.beta = init, min_w, max_w, beta
+        self.lock = threading.Lock()
 
     def window(self):
         return max(1, int(self.cwnd))
 
-    def on_ack(self):                       # +1 część na RTT
+    def on_ack(self, rtt=None):             # +1 chunk na RTT
         self.cwnd = min(self.max_w, self.cwnd + 1.0 / self.cwnd)
 
-    def on_loss(self):                      # x0.5
+    def on_loss(self, reason):              # x beta
         self.cwnd = max(self.min_w, self.cwnd * self.beta)
 
 
+class DelayAIMD(AIMD):
+    """AIMD z sygnałem przeciążenia z opóźnienia (w duchu TCP Vegas / LEDBAT).
+
+    Kolejka w wąskim gardle zwiększa RTT zanim pojawią się straty, więc reagując na
+    wzrost RTT nadajnik nie zapełnia bufora i nie podbija opóźnień innego ruchu.
+    """
+    kind = "daimd"
+
+    def __init__(self, init=4.0, alpha=None, beta=None, floor_ms=None, **kw):
+        super().__init__(init=init, beta=_env_f("STONX_DAIMD_BETA", 0.7) if beta is None else beta, **kw)
+        self.alpha = _env_f("STONX_DAIMD_ALPHA", 0.5) if alpha is None else alpha
+        self.floor = (_env_f("STONX_DAIMD_FLOOR_MS", 2.0) if floor_ms is None else floor_ms) / 1000.0
+        self.min_rtt = None
+        self.last_cut = 0.0
+
+    def on_ack(self, rtt=None):
+        if rtt is not None:
+            self.min_rtt = rtt if self.min_rtt is None else min(self.min_rtt, rtt)
+            target = self.min_rtt * (1 + self.alpha) + self.floor
+            now = time.monotonic()
+            if rtt > target:
+                if now - self.last_cut >= rtt:      # max jedno cięcie na RTT
+                    self.cwnd = max(self.min_w, self.cwnd * self.beta)
+                    self.last_cut = now
+                return
+        super().on_ack(rtt)
+
+    def on_loss(self, reason):
+        if reason == "timeout":             # tylko poważna utrata (brak ACK w RTO)
+            super().on_loss(reason)
+
+
 CC_SPEC = os.environ.get("STONX_CC", "aimd:4")
-MIN_RTO = float(os.environ.get("STONX_MIN_RTO", "0.2"))
+MIN_RTO = _env_f("STONX_MIN_RTO", 0.2)
 MAX_RTO = 1.0
+SNAP_RX_TTL = 10.0
 
 
 def _factory():
     kind, _, arg = CC_SPEC.partition(":")
     if kind == "aimd":
         return lambda: AIMD(init=float(arg or 4))
+    if kind == "daimd":
+        return lambda: DelayAIMD(init=float(arg or 4))
     return lambda: FixedWindow(int(arg or 16))
 
 
 CC_FACTORY = _factory()
 _cc_by_ip = {}
+_cc_lock = threading.Lock()
 
 
 def cc_for(ip):
-    return _cc_by_ip.setdefault(ip, CC_FACTORY())
+    with _cc_lock:
+        return _cc_by_ip.setdefault(ip, CC_FACTORY())
+
+
+# --- ślad cwnd (do korelacji z RTT zleceń) ---
+TRACE_FIELDS = ["timestamp_mono_ns", "peer", "transfer_id", "cc", "t_ms", "cwnd", "inflight", "srtt_ms", "event"]
+_trace_lock = threading.Lock()
+
+
+def _trace_path():
+    return Path(os.environ.get("STONX_RUN_DIR", ".")).resolve() / "cwnd_trace.csv"
+
+
+def _write_trace(rows):
+    if not rows:
+        return
+    path = _trace_path()
+    with _trace_lock:
+        new = not path.exists()
+        with open(path, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f, delimiter=";")
+            if new:
+                w.writerow(TRACE_FIELDS)
+            w.writerows(rows)
 
 
 def _make_socket():
@@ -65,7 +148,12 @@ def _make_socket():
     return s
 
 
-def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None):
+def _noop(**_kw):
+    pass
+
+
+def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None, on_event=_noop):
+    """on_event(direction, msg_type, size, sequence) - callback do logu zdarzeń serwera."""
     srtt = getattr(cc, "srtt", None)
     rttvar = getattr(cc, "rttvar", None)
     rto = max(getattr(cc, "rto", rto), MIN_RTO)
@@ -78,32 +166,47 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
     sock = _make_socket()
     sock.connect((ip, port))
 
-    inflight = {}                           # idx -> [czas_wysłania, retries, późniejsze_ACK]
+    inflight = {}                           # idx -> [czas_wysłania, retries, późniejsze_ACK, nr_transmisji]
+    tx_no = 0
     acked = 0
     next_idx = 0
-    srtt = rttvar = None
     last_loss = 0.0
     stats = {"parts": total, "bytes": len(payload), "sent": 0, "retx": 0,
-             "losses": 0, "ok": False}
+             "timeouts": 0, "fast_retx": 0, "losses": 0,
+             "data_bytes": 0, "retx_bytes": 0, "ack_bytes": 0, "acks": 0, "ok": False}
     t0 = time.monotonic()
 
     def mark(event):
         if trace is not None:
-            trace.append(((time.monotonic() - t0) * 1000, cc.cwnd, len(inflight), event))
+            trace.append((time.monotonic_ns(), (time.monotonic() - t0) * 1000, cc.cwnd, len(inflight),
+                          "" if srtt is None else srtt * 1000, event))
+
+    def send(idx, retx):
+        nonlocal tx_no
+        tx_no += 1
+        sock.send(msgs[idx])
+        n = len(msgs[idx])
+        stats["sent"] += 1
+        if retx:
+            stats["retx"] += 1
+            stats["retx_bytes"] += n
+        else:
+            stats["data_bytes"] += n
+        on_event(direction="TX", msg_type="snap_data_retx" if retx else protocol.MSG_SNAP_DATA,
+                 size=n, sequence=idx)
 
     def retransmit(idx, st, now, reason):
         nonlocal last_loss, rto
+        stats["timeouts" if reason == "timeout" else "fast_retx"] += 1
         if st[0] >= last_loss:              # jedno zdarzenie straty na okno
-            cc.on_loss()
+            cc.on_loss(reason)
             last_loss = now
             stats["losses"] += 1
             if reason == "timeout":
                 rto = min(rto * 2, MAX_RTO)
             mark(reason)
-        sock.send(msgs[idx])
-        st[0], st[1], st[2] = now, st[1] + 1, 0
-        stats["sent"] += 1
-        stats["retx"] += 1
+        send(idx, True)
+        st[0], st[1], st[2], st[3] = now, st[1] + 1, 0, tx_no
 
     try:
         while acked < total:
@@ -118,10 +221,9 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
 
             # 2. nowe części w granicach okna
             while next_idx < total and len(inflight) < cc.window():
-                sock.send(msgs[next_idx])
-                inflight[next_idx] = [time.monotonic(), 0, 0]
+                send(next_idx, False)
+                inflight[next_idx] = [time.monotonic(), 0, 0, tx_no]
                 next_idx += 1
-                stats["sent"] += 1
 
             # 3. ACK
             deadline = min(st[0] for st in inflight.values()) + rto
@@ -139,15 +241,16 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
             if m_type != protocol.MSG_SNAP_ACK:
                 continue
             a_tid, idx = protocol.unpack_snap_ack(data[5:])
+            stats["acks"] += 1
+            stats["ack_bytes"] += len(data)
+            on_event(direction="RX", msg_type=protocol.MSG_SNAP_ACK, size=len(data), sequence=idx)
             st = inflight.pop(idx, None) if a_tid == tid else None
             if st is None:
                 continue
 
             acked += 1
-            cc.on_ack()
-            mark("ack")
-
-            if st[1] == 0:                  # Karn
+            rtt = None
+            if st[1] == 0:                  # Karn: RTT tylko z nieretransmitowanych
                 rtt = time.monotonic() - st[0]
                 if srtt is None:
                     srtt, rttvar = rtt, rtt / 2
@@ -155,11 +258,14 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
                     rttvar = 0.75 * rttvar + 0.25 * abs(srtt - rtt)
                     srtt = 0.875 * srtt + 0.125 * rtt
                 rto = min(MAX_RTO, max(MIN_RTO, srtt + 4 * rttvar))
+            cc.on_ack(rtt)
+            mark("ack")
 
-            # fast retransmit: 3 ACK-i dla późniejszych części = starsza zginęła
+            # fast retransmit: 3 ACK-i dla części wysłanych PÓŹNIEJ niż ostatnia transmisja
+            # starszej = starsza zginęła (bez warunku czasu retx byłby powtarzany fałszywie)
             now = time.monotonic()
             for j, sj in list(inflight.items()):
-                if j < idx:
+                if j < idx and st[3] > sj[3]:
                     sj[2] += 1
                     if sj[2] == 3:
                         retransmit(j, sj, now, "fast_retx")
@@ -173,15 +279,12 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
         sock.close()
 
 
-def run(ip, port, tid, payload, cc):
+def run(ip, port, tid, payload, cc, on_event=_noop):
+    """Jeden transfer na klienta naraz (wspólny stan CC), kolejne czekają na lock."""
     trace = []
-    stats = send_snapshot(ip, port, tid, payload, cc, trace=trace)
-    ms = stats.get("ms", 0) or 1
-
-    if stats["parts"] > 1:
-        label = CC_SPEC.replace(":", "")
-        with open(f"cwnd_{label}.csv", "a") as f:
-            for t, cwnd, infl, ev in trace:
-                f.write(f"{ip};{tid};{t:.2f};{cwnd:.2f};{infl};{ev}\n")
-        print(f"[{CC_SPEC}] {ip} tid={tid} {stats} goodput={stats['bytes'] / ms:.0f} KB/s")
+    with cc.lock:
+        stats = send_snapshot(ip, port, tid, payload, cc, trace=trace, on_event=on_event)
+    _write_trace([(ns, ip, tid, CC_SPEC, f"{t:.3f}", f"{w:.3f}", infl,
+                   srtt if srtt == "" else f"{srtt:.3f}", ev)
+                  for ns, t, w, infl, srtt, ev in trace])
     return stats

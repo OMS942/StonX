@@ -75,6 +75,21 @@ server_metrics = {
     'tcp_messages_sent': 0,
     'price_updates_sent': 0,
     'tcp_connections_accepted': 0,
+    # RUDP (snapshot przez UDP) - narzut liczony osobno
+    'rudp_transfers_ok': 0,
+    'rudp_transfers_failed': 0,
+    'rudp_chunks_sent': 0,
+    'rudp_retx': 0,
+    'rudp_timeouts': 0,
+    'rudp_fast_retx': 0,
+    'rudp_loss_events': 0,
+    'rudp_acks_received': 0,
+    'rudp_payload_bytes': 0,
+    'rudp_data_bytes': 0,
+    'rudp_retx_bytes': 0,
+    'rudp_ack_bytes': 0,
+    'rudp_transfer_ms_total': 0.0,
+    'rudp_cc': snapshot_udp.CC_SPEC,
 }
 
 message_stats = {}
@@ -109,6 +124,8 @@ MSG_NAMES = {
 }
 
 def message_name(msg_type):
+    if isinstance(msg_type, str):   # pseudo-typy bez osobnego kodu na drucie, np. snap_data_retx
+        return msg_type
     return MSG_NAMES.get(msg_type, f'unknown_{msg_type}')
 
 
@@ -150,30 +167,6 @@ def record_event(*, direction, transport, msg_type, size, peer='', user='', sequ
         pass
 
 
-import queue
-
-# Kolejka na zdarzenia w RAM (bardzo szybka i thread-safe w Pythonie)
-event_queue = queue.Queue(maxsize=500_000)
-
-
-def record_event(*, direction, transport, msg_type, size, peer='', user='', sequence='', processing_ms=''):
-    # Wątek TCP robi TYLKO to (zajmuje < 1 microsecond):
-    try:
-        event_queue.put_nowait((
-            time.time(),
-            time.monotonic_ns(),
-            direction,
-            transport,
-            msg_type,
-            size,
-            peer,
-            user,
-            sequence,
-            processing_ms
-        ))
-    except queue.Full:
-        pass  # Zabezpieczenie przed przepełnieniem RAMu
-
 
 def logger_worker_thread():
     """Osobny wątek w tle, który zdejmuje zdarzenia z kolejki i zapisuje do CSV"""
@@ -187,7 +180,7 @@ def logger_worker_thread():
         (ts_wall, ts_mono, direction, transport, msg_type,
          size, peer, user, sequence, processing_ms) = item
 
-        msg_name = MSG_NAMES.get(msg_type, f'unknown_{msg_type}')
+        msg_name = message_name(msg_type)
 
         row = {
             'timestamp_wall': ts_wall,
@@ -420,6 +413,43 @@ def udp_send(sock):
 
 
 # ============================================================
+# RUDP - TRANSFER SNAPSHOTU
+# ============================================================
+
+
+def rudp_transfer(ip, udp_port, request_id, snap_payload, user):
+    peer = f'{ip}:{udp_port}'
+
+    def on_event(*, direction, msg_type, size, sequence):
+        record_event(direction=direction, transport='RUDP', msg_type=msg_type,
+                     size=size, peer=peer, user=user, sequence=sequence)
+
+    try:
+        st = snapshot_udp.run(ip, udp_port, request_id, snap_payload,
+                              snapshot_udp.cc_for(ip), on_event=on_event)
+    except Exception:
+        log.exception('RUDP transfer error')
+        with metrics_lock:
+            server_metrics['rudp_transfers_failed'] += 1
+        return
+
+    with metrics_lock:
+        m = server_metrics
+        m['rudp_transfers_ok' if st['ok'] else 'rudp_transfers_failed'] += 1
+        m['rudp_chunks_sent'] += st['sent']
+        m['rudp_retx'] += st['retx']
+        m['rudp_timeouts'] += st['timeouts']
+        m['rudp_fast_retx'] += st['fast_retx']
+        m['rudp_loss_events'] += st['losses']
+        m['rudp_acks_received'] += st['acks']
+        m['rudp_payload_bytes'] += st['bytes']
+        m['rudp_data_bytes'] += st['data_bytes']
+        m['rudp_retx_bytes'] += st['retx_bytes']
+        m['rudp_ack_bytes'] += st['ack_bytes']
+        m['rudp_transfer_ms_total'] += st.get('ms', 0.0)
+
+
+# ============================================================
 # OBSŁUGA KLIENTA TCP
 # ============================================================
 
@@ -568,8 +598,8 @@ def client_handle(conn, addr):
 
                 ip = conn.getpeername()[0]
                 threading.Thread(
-                    target=snapshot_udp.run,
-                    args=(ip, udp_port, request_id, snap_payload, snapshot_udp.cc_for(ip)),
+                    target=rudp_transfer,
+                    args=(ip, udp_port, request_id, snap_payload, authenticated_user),
                     daemon=True,
                 ).start()
 

@@ -302,8 +302,24 @@ class StonXClient:
             self.log.exception("Failed to get snapshot")
             self.record_metric("send_error", "snapshot_req")
 
+    SNAP_RX_TTL_S = 10.0   # niedokończony transfer bez nowych chunków -> porzucony
+
+    def _purge_snap_rx(self):
+        now = time.monotonic_ns()
+        for tid in [t for t, rx in self.snap_rx.items()
+                    if now - rx["last_ns"] > self.SNAP_RX_TTL_S * 1e9]:
+            rx = self.snap_rx.pop(tid)
+            self.snap_done.append(tid)
+            self.record_metric("snap_abandoned", "snapshot_resp", request_id=tid,
+                               bytes_count=rx["bytes"],
+                               detail=f"chunks={len(rx['parts'])}/{rx['total']}")
+
     def snap_loop(self):
+        last_purge = time.monotonic()
         while self.running:
+            if time.monotonic() - last_purge > 1.0:
+                self._purge_snap_rx()
+                last_purge = time.monotonic()
             try:
                 data, addr = self.sock_UDP_snap.recvfrom(2048)
             except socket.timeout:
@@ -317,12 +333,23 @@ class StonXClient:
                 continue
             tid, idx, total, chunk = protocol.unpack_snap_data(data[5:5 + m_len])
 
-            self.sock_UDP_snap.sendto(protocol.pack_snap_ack(tid, idx), addr)
+            ack = protocol.pack_snap_ack(tid, idx)
+            self.sock_UDP_snap.sendto(ack, addr)
 
-            if tid in self.snap_done:
+            if tid in self.snap_done:   # spóźniony duplikat (ACK zgubiony / retx po komplecie)
+                self.record_metric("snap_dup_late", "snap_data", request_id=tid, sequence=idx,
+                                   bytes_count=len(data))
                 continue
-            rx = self.snap_rx.setdefault(tid, {"total": total, "parts": {}, "bytes": 0})
+            now = time.monotonic_ns()
+            rx = self.snap_rx.setdefault(tid, {"total": total, "parts": {}, "bytes": 0,
+                                               "first_ns": now, "last_ns": now, "dups": 0,
+                                               "dup_bytes": 0, "acks": 0, "ack_bytes": 0})
+            rx["last_ns"] = now
+            rx["acks"] += 1
+            rx["ack_bytes"] += len(ack)
             if idx in rx["parts"]:
+                rx["dups"] += 1
+                rx["dup_bytes"] += len(data)
                 continue
             rx["parts"][idx] = chunk
             rx["bytes"] += len(data)
@@ -331,9 +358,9 @@ class StonXClient:
                 del self.snap_rx[tid]
                 self.snap_done.append(tid)
                 full = b"".join(rx["parts"][i] for i in range(rx["total"]))
-                self._on_snapshot(tid, full, rx["bytes"])
+                self._on_snapshot(tid, full, rx)
 
-    def _on_snapshot(self, tid, payload, total_bytes):
+    def _on_snapshot(self, tid, payload, rx):
         history, balance, stocks = protocol.unpack_snapshot(payload)
 
         snapshot_rtt = ""
@@ -346,11 +373,15 @@ class StonXClient:
                     snapshot_rtt = (time.monotonic_ns() - req["ts_ns"]) / 1_000_000
                     break
 
-        detail = f"history_items={len(history)}"
+        transfer_ms = (rx["last_ns"] - rx["first_ns"]) / 1_000_000
+        detail = (f"history_items={len(history)};chunks={rx['total']};dups={rx['dups']};"
+                  f"dup_bytes={rx['dup_bytes']};acks={rx['acks']};ack_bytes={rx['ack_bytes']};"
+                  f"transfer_ms={transfer_ms:.3f}")
         if late:
             detail += ";late_after_timeout=true"
-        self.record_metric("receive", "snapshot_resp", request_id=tid,
-                           bytes_count=total_bytes, rtt_ms=snapshot_rtt, detail=detail)
+        last_seq = max((item[2] for item in history), default="")
+        self.record_metric("receive", "snapshot_resp", request_id=tid, sequence=last_seq,
+                           bytes_count=rx["bytes"], rtt_ms=snapshot_rtt, detail=detail)
         self.signals.snapshot.emit(history, balance, stocks)
 
     def tcp_loop(self):
