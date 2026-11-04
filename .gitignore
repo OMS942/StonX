@@ -1,0 +1,12 @@
+.venv/
+.idea/
+__pycache__/
+*.pyc
+.goutputstream-*
+Wyniki/
+charts/
+report/
+*.csv
+*.7z
+output.json
+dane.json
