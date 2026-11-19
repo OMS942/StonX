@@ -97,19 +97,26 @@ def main():
     ap.add_argument("--series", default="E0", help="E0..E7, lista po przecinku albo 'all'")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--variants", default="",
+                    help="Tylko konfiguracje z tymi wariantami, np. 'C2,D' (mix 'A,C2' też pasuje do C2)")
+    ap.add_argument("--out", default=RESULTS_ROOT, help="Katalog wyników (np. results_rudp_v2 przy powtórce)")
     args = ap.parse_args()
 
     names = ORDER if args.series == "all" else args.series.split(",")
     total = 0
     for name in names:
         configs = list(SERIES[name]())
+        if args.variants:
+            want = set(args.variants.split(","))
+            configs = [c for c in configs
+                       if want & set((c.get("mix") or c.get("variant", "")).split(","))]
         total += len(configs) * args.reps
         print(f"# {name}: {len(configs)} konfiguracji x {args.reps} powt. - {SERIES[name].__doc__}")
         for cfg in configs:
             if args.dry_run:
                 print("   ", cfg)
             else:
-                run_tests(**COMMON, **cfg, num_runs=args.reps, results_root=f"{RESULTS_ROOT}/{name}")
+                run_tests(**COMMON, **cfg, num_runs=args.reps, results_root=f"{args.out}/{name}")
     hours = total * (DURATION + RUN_OVERHEAD_S) / 3600
     print(f"# razem {total} przebiegów, ~{hours:.1f} h")
 

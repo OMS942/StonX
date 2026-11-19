@@ -54,7 +54,7 @@ def rtt_stats(prefix, values):
 
 def client_snapshot_summary(events):
     """events: wiersze *_events.csv (dict) z kluczem _client."""
-    order_rtts, full_rtts, nack_rtts, goodputs, transfer_ms = [], [], [], [], []
+    order_rtts, full_rtts, nack_rtts, goodputs, transfer_ms, transfer_gp = [], [], [], [], [], []
     kind_by_req = {}
     sums = dict(snap_dups=0, snap_dup_bytes=0, client_ack_bytes=0, fec_recovered=0,
                 fec_multi_loss=0, client_parity_bytes=0)
@@ -84,6 +84,8 @@ def client_snapshot_summary(events):
                     goodputs.append(size * 8 / (rtt * 1000))          # Mb/s
                 if d.get("transfer_ms") is not None:
                     transfer_ms.append(float(d["transfer_ms"]))
+                    if size and float(d["transfer_ms"]) > 0:
+                        transfer_gp.append(size * 8 / (float(d["transfer_ms"]) * 1000))
             elif kind == "nack" and rtt is not None:
                 counts["snap_nack_completed"] += 1
                 nack_rtts.append(rtt)
@@ -105,7 +107,8 @@ def client_snapshot_summary(events):
     out.update(rtt_stats("order_rtt", order_rtts))
     out.update(rtt_stats("snap_rtt", full_rtts))          # czas żądanie -> komplet (pełny snapshot)
     out.update({k: v for k, v in rtt_stats("snap_nack_rtt", nack_rtts).items() if not k.endswith("_n")})
-    out["snap_goodput_mbps_mean"] = mean(goodputs)
+    out["snap_goodput_mbps_mean"] = mean(goodputs)        # z snap_rtt: zawiera czekanie w kolejce żądań
+    out["snap_transfer_goodput_mbps"] = mean(transfer_gp)  # tylko RUDP: sam transfer
     out["snap_transfer_ms_mean"] = mean(transfer_ms)       # tylko RUDP: 1. chunk -> komplet
     out["snap_transfer_ms_p95"] = percentile(transfer_ms, 95)
     out.update(counts)

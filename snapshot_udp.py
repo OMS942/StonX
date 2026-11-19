@@ -197,8 +197,12 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
                           "" if srtt is None else srtt * 1000, event))
 
     def send(idx, retx):
+        """Zwraca czas sprzed send(): wywłaszczenie wątku (GIL) po wysłaniu może wtedy tylko
+        wydłużyć próbkę RTT. Znacznik po send() dawał próbki krótsze od fizycznego RTT,
+        co psuło min_rtt w daimd (okno zostawało na 1)."""
         nonlocal tx_no
         tx_no += 1
+        t_sent = time.monotonic()
         sock.send(msgs[idx])
         n = len(msgs[idx])
         stats["sent"] += 1
@@ -209,6 +213,7 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
             stats["data_bytes"] += n
         on_event(direction="TX", msg_type="snap_data_retx" if retx else protocol.MSG_SNAP_DATA,
                  size=n, sequence=idx)
+        return t_sent
 
     def retransmit(idx, st, now, reason):
         nonlocal last_loss, rto
@@ -220,8 +225,8 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
             if reason == "timeout":
                 rto = min(rto * 2, MAX_RTO)
             mark(reason)
-        send(idx, True)
-        st[0], st[1], st[2], st[3] = now, st[1] + 1, 0, tx_no
+        t_sent = send(idx, True)
+        st[0], st[1], st[2], st[3] = t_sent, st[1] + 1, 0, tx_no
 
     try:
         while acked < total:
@@ -236,8 +241,8 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
 
             # 2. nowe części w granicach okna
             while next_idx < total and len(inflight) < cc.window():
-                send(next_idx, False)
-                inflight[next_idx] = [time.monotonic(), 0, 0, tx_no]
+                t_sent = send(next_idx, False)
+                inflight[next_idx] = [t_sent, 0, 0, tx_no]
                 pmsg = parity.get(next_idx)
                 if pmsg is not None:        # parity poza oknem, bez potwierdzeń i retransmisji
                     sock.send(pmsg)

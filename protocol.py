@@ -182,11 +182,10 @@ SNAP_PARITY_HDR = struct.Struct("!IHHHH")   # transfer_id, block_start, k, total
 def xor_chunks(chunks, size=None):
     """XOR chunków dopełnionych zerami do wspólnej długości."""
     size = size or max(len(c) for c in chunks)
-    acc = bytearray(size)
-    for c in chunks:
-        for i, b in enumerate(c):
-            acc[i] ^= b
-    return bytes(acc)
+    acc = 0
+    for c in chunks:   # XOR na liczbach całkowitych - pętla po bajtach w Pythonie trzymała GIL dziesiątki ms
+        acc ^= int.from_bytes(c.ljust(size, b"\0"), "big")
+    return acc.to_bytes(size, "big")
 
 
 def pack_snap_parity(tid, block_start, k, total, last_len, parity):
