@@ -1,0 +1,158 @@
+"""Mechanizmy bezpieczeństwa StonX (część 7 pracy). Każdy włączany osobno przez env,
+żeby ten sam kod mierzył wariant bez obrony i z obroną.
+
+  STONX_TLS=1           TLS 1.3 na wszystkich połączeniach TCP (login, zlecenia, snapshot TCP)
+  STONX_PW_HASH=1       hasła na serwerze jako scrypt + sól zamiast tekstu jawnego
+  STONX_FEED_AUTH=      none | hmac (klucz grupowy, 16 B znacznika) | ed25519 (podpis, 64 B)
+  STONX_CERT_DIR        katalog z ca.pem, server.pem, server.key (gen_certs())
+"""
+import hashlib
+import hmac
+import os
+import secrets
+import ssl
+import struct
+import subprocess
+from pathlib import Path
+
+import protocol
+
+TLS = os.environ.get("STONX_TLS", "0") == "1"
+PW_HASH = os.environ.get("STONX_PW_HASH", "0") == "1"
+FEED_AUTH = os.environ.get("STONX_FEED_AUTH", "none")
+CERT_DIR = Path(os.environ.get("STONX_CERT_DIR", Path(__file__).resolve().parent / "certs"))
+SERVER_NAME = "stonx-server"
+
+assert FEED_AUTH in ("none", "hmac", "ed25519"), FEED_AUTH
+
+
+# ============================================================
+# TLS
+# ============================================================
+
+def gen_certs(cert_dir=CERT_DIR):
+    """Własne CA + certyfikat serwera (openssl CLI, jest w każdym Ubuntu). Idempotentne."""
+    d = Path(cert_dir)
+    if (d / "server.pem").exists():
+        return d
+    d.mkdir(parents=True, exist_ok=True)
+
+    def run(*a):
+        subprocess.run(["openssl", *a], check=True, capture_output=True)
+
+    run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+        "-keyout", str(d / "ca.key"), "-out", str(d / "ca.pem"), "-days", "3650", "-subj", "/CN=StonX CA")
+    run("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+        "-keyout", str(d / "server.key"), "-out", str(d / "server.csr"), "-subj", f"/CN={SERVER_NAME}")
+    (d / "san.ext").write_text(f"subjectAltName=DNS:{SERVER_NAME}\n")
+    run("x509", "-req", "-in", str(d / "server.csr"), "-CA", str(d / "ca.pem"), "-CAkey", str(d / "ca.key"),
+        "-CAcreateserial", "-out", str(d / "server.pem"), "-days", "3650", "-extfile", str(d / "san.ext"))
+    return d
+
+
+def server_context():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(CERT_DIR / "server.pem", CERT_DIR / "server.key")
+    # Bez biletów sesji: TLS 1.3 wysyła je po handshake'u, a klient czyta i pisze na tym samym
+    # gnieździe z dwóch wątków (tcp_loop + bot) - bilety wymuszałyby zapis w trakcie odczytu.
+    ctx.num_tickets = 0
+    return ctx
+
+
+def client_context():
+    # Klient ufa tylko naszemu CA i sprawdza nazwę serwera -> brak MITM z fałszywym certyfikatem
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(CERT_DIR / "ca.pem")
+    return ctx
+
+
+# ============================================================
+# HASŁA
+# ============================================================
+
+SCRYPT = dict(n=2 ** 14, r=8, p=1)   # ~16 MB RAM, kilkadziesiąt ms na próbę (parametry z RFC 7914)
+
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    return salt, hashlib.scrypt(password.encode(), salt=salt, dklen=32, **SCRYPT)
+
+
+def check_password(stored, password):
+    """stored: tekst jawny (stary wariant) albo (salt, hash)."""
+    if isinstance(stored, tuple):
+        salt, digest = stored
+        return hmac.compare_digest(hash_password(password, salt)[1], digest)
+    return hmac.compare_digest(stored.encode(), password.encode())
+
+
+# ============================================================
+# UWIERZYTELNIANIE FEEDU MULTICAST
+# ============================================================
+# MSG_PRICE_AUTH payload = epoch(H) + ST_PRICE_UPDATE (25 B) + znacznik (HMAC 16 B / podpis 64 B)
+# Znacznik obejmuje typ, epokę i seq, więc nie da się podmienić ceny ani przenieść pakietu do innej epoki.
+
+EPOCH = struct.Struct("!H")
+HMAC_LEN = 16
+
+
+class FeedSigner:
+    """Strona serwera: podpisuje datagramy feedu i wydaje materiał klucza klientom po zalogowaniu."""
+
+    def __init__(self, mode=FEED_AUTH):
+        self.mode = mode
+        self.epoch = 1
+        if mode == "hmac":
+            self.key = secrets.token_bytes(32)
+            self.public = self.key          # klucz grupowy - ten sam u wszystkich klientów
+        elif mode == "ed25519":
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            from cryptography.hazmat.primitives import serialization
+            self._sk = Ed25519PrivateKey.generate()
+            self.public = self._sk.public_key().public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw)   # klient dostaje tylko klucz publiczny
+
+    def pack(self, seq, ticker, price, ts):
+        if self.mode == "none":
+            return protocol.pack_price_update(seq, ticker, price, ts)
+        body = EPOCH.pack(self.epoch) + protocol.ST_PRICE_UPDATE.pack(seq, ticker.encode("ascii"), price, ts)
+        signed = bytes([protocol.MSG_PRICE_AUTH]) + body
+        if self.mode == "hmac":
+            tag = hmac.new(self.key, signed, hashlib.sha256).digest()[:HMAC_LEN]
+        else:
+            tag = self._sk.sign(signed)
+        return protocol._pack_message(protocol.MSG_PRICE_AUTH, body + tag)
+
+    def key_message(self):
+        return protocol.pack_feed_key(self.mode, self.epoch, self.public)
+
+
+class FeedVerifier:
+    """Strona klienta. Zwraca (seq, ticker, price, ts) albo None, gdy znacznik jest zły."""
+
+    def __init__(self, mode, epoch, key):
+        self.mode, self.epoch, self.key = mode, epoch, key
+        if mode == "ed25519":
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            self._pk = Ed25519PublicKey.from_public_bytes(key)
+
+    def verify(self, payload):
+        tag_len = HMAC_LEN if self.mode == "hmac" else 64
+        n = EPOCH.size + protocol.ST_PRICE_UPDATE.size
+        if len(payload) != n + tag_len:
+            return None
+        body, tag = payload[:n], payload[n:]
+        if EPOCH.unpack_from(body)[0] != self.epoch:
+            return None
+        signed = bytes([protocol.MSG_PRICE_AUTH]) + body
+        if self.mode == "hmac":
+            if not hmac.compare_digest(hmac.new(self.key, signed, hashlib.sha256).digest()[:HMAC_LEN], tag):
+                return None
+        else:
+            try:
+                self._pk.verify(tag, signed)
+            except Exception:
+                return None
+        return protocol.unpack_price_update(body[EPOCH.size:])

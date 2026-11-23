@@ -16,6 +16,8 @@ MSG_RESPONSE = 11
 MSG_SNAP_DATA = 14   # wolne numery
 MSG_SNAP_ACK = 15
 MSG_SNAP_PARITY = 16  # FEC XOR dla bloku chunków snapshotu
+MSG_PRICE_AUTH = 17   # feed z znacznikiem HMAC / podpisem Ed25519 (security.py)
+MSG_FEED_KEY = 18     # materiał klucza feedu, wysyłany po TCP(+TLS) po zalogowaniu
 
 
 # Order types & Statuses
@@ -254,6 +256,19 @@ def unpack_snapshot(data):
         stocks[ticker] = {'amount': amount, 'avg_price': avg_price}
 
     return prices, balance, stocks
+
+
+FEED_AUTH_MODES = {"hmac": 1, "ed25519": 2}
+
+
+def pack_feed_key(mode, epoch, key):
+    return _pack_message(MSG_FEED_KEY, struct.pack("!BH", FEED_AUTH_MODES[mode], epoch) + key)
+
+
+def unpack_feed_key(payload):
+    code, epoch = struct.unpack_from("!BH", payload, 0)
+    mode = {v: k for k, v in FEED_AUTH_MODES.items()}[code]
+    return mode, epoch, bytes(payload[3:])
 
 
 def pack_order_req(type, ticker, amount):

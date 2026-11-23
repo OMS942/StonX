@@ -13,6 +13,7 @@ import queue
 from pathlib import Path
 
 import protocol
+import security
 import snapshot_udp
 import server_core
 from server_core import ExchangeEngine
@@ -54,6 +55,11 @@ log = logging.getLogger('stonx.server')
 # ============================================================
 
 engine = ExchangeEngine()
+feed_signer = security.FeedSigner()
+tls_ctx = security.server_context() if security.TLS else None
+if security.PW_HASH:   # serwer nie przechowuje haseł jawnym tekstem
+    for _acc in engine.accounts.values():
+        _acc["password"] = security.hash_password(_acc["password"])
 
 
 # ============================================================
@@ -96,6 +102,17 @@ server_metrics = {
     'rudp_cc': snapshot_udp.CC_SPEC,
     'rudp_fec_k': snapshot_udp.FEC_K,
     'snap_limit': server_core.SNAP_LIMIT,
+    # Bezpieczeństwo (security.py)
+    'sec_tls': security.TLS,
+    'sec_pw_hash': security.PW_HASH,
+    'sec_feed_auth': security.FEED_AUTH,
+    'sec_tls_handshakes': 0,
+    'sec_tls_handshake_fail': 0,
+    'sec_tls_handshake_ms_total': 0.0,
+    'sec_login_ok': 0,
+    'sec_login_failed': 0,
+    'sec_login_ms_total': 0.0,
+    'sec_feed_auth_bytes': 0,
 }
 
 message_stats = {}
@@ -382,12 +399,7 @@ def udp_send(sock):
             started = time.monotonic_ns()
 
             seq, ticker, price, ts = engine.update_price()
-            message = protocol.pack_price_update(
-                seq,
-                ticker,
-                price,
-                ts,
-            )
+            message = feed_signer.pack(seq, ticker, price, ts)
 
             sock.sendto(message, (MCAST_GRP, PORT_UDP))
 
@@ -398,7 +410,7 @@ def udp_send(sock):
             record_event(
                 direction='TX',
                 transport='UDP',
-                msg_type=protocol.MSG_PRICE_UPDATE,
+                msg_type=protocol.MSG_PRICE_UPDATE if feed_signer.mode == 'none' else protocol.MSG_PRICE_AUTH,
                 size=len(message),
                 peer=f'{MCAST_GRP}:{PORT_UDP}',
                 sequence=seq,
@@ -409,6 +421,8 @@ def udp_send(sock):
                 server_metrics['udp_feed_messages_sent'] += 1
                 server_metrics['udp_feed_bytes_sent'] += len(message)
                 server_metrics['price_updates_sent'] += 1
+                if feed_signer.mode != 'none':   # narzut uwierzytelnienia: epoka + znacznik
+                    server_metrics['sec_feed_auth_bytes'] += len(message) - 30
 
             time.sleep(0.25)
 
@@ -469,6 +483,30 @@ def client_handle(conn, addr):
 
     log.info(f'Client connected via TCP: {peer}')
 
+    if tls_ctx is not None:
+        t0 = time.monotonic_ns()
+        try:
+            conn.settimeout(5.0)
+            conn = tls_ctx.wrap_socket(conn, server_side=True)
+            conn.settimeout(None)
+        except Exception as e:   # np. klient bez TLS albo skaner portów
+            with metrics_lock:
+                server_metrics['sec_tls_handshake_fail'] += 1
+            record_event(direction='RX', transport='SEC', msg_type='tls_handshake_fail', size=0,
+                         peer=peer, processing_ms=(time.monotonic_ns() - t0) / 1e6)
+            log.info(f'TLS handshake failed {peer}: {e}')
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        hs_ms = (time.monotonic_ns() - t0) / 1e6
+        with metrics_lock:
+            server_metrics['sec_tls_handshakes'] += 1
+            server_metrics['sec_tls_handshake_ms_total'] += hs_ms
+        record_event(direction='RX', transport='SEC', msg_type='tls_handshake', size=0,
+                     peer=peer, processing_ms=hs_ms)
+
     try:
         while engine.running:
             m_type, payload, message_size = recv_tcp(conn)
@@ -490,7 +528,15 @@ def client_handle(conn, addr):
             if m_type == protocol.MSG_LOGIN_REQ:
                 login, password = protocol.unpack_login_req(payload)
 
-                if engine.authenticate(login, password):
+                ok = engine.authenticate(login, password)
+                auth_ms = (time.monotonic_ns() - started) / 1e6
+                with metrics_lock:
+                    server_metrics['sec_login_ok' if ok else 'sec_login_failed'] += 1
+                    server_metrics['sec_login_ms_total'] += auth_ms
+                record_event(direction='RX', transport='SEC', msg_type='login_ok' if ok else 'login_failed',
+                             size=0, peer=peer, user=login, processing_ms=auth_ms)
+
+                if ok:
                     response = protocol.pack_response(0, 0)
 
                     send_tcp(
@@ -514,6 +560,10 @@ def client_handle(conn, addr):
                     )
 
                     authenticated_user = login
+
+                    if feed_signer.mode != 'none':   # klucz feedu tylko po uwierzytelnieniu (i po TLS, jeśli włączony)
+                        send_tcp(conn, feed_signer.key_message(), msg_type=protocol.MSG_FEED_KEY,
+                                 peer=peer, user=login)
 
                     if login not in engine.active_clients:
                         engine.active_clients[login] = set()

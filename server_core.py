@@ -126,9 +126,8 @@ class ExchangeEngine:
             return requested_history, user_account["balance"], user_account["stocks"]
 
     def authenticate(self, login, password):
-        if login in self.accounts and self.accounts[login]["password"] == password:
-            return True
-        return False
+        import security   # porównanie w stałym czasie; scrypt, gdy STONX_PW_HASH=1
+        return login in self.accounts and security.check_password(self.accounts[login]["password"], password)
 
     def _update_regime(self):
         """Simulates sentiment changes"""

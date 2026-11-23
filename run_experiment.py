@@ -24,6 +24,7 @@ import psutil
 import argparse
 
 import rudp_metrics
+import security_metrics
 
 setLogLevel('info')
 
@@ -152,6 +153,31 @@ VARIANTS = {
 }
 
 
+# Ataki (część bezpieczeństwa): skrypty z attacks/ uruchamiane na hoście hA od --attack-start.
+# Wpis: lista (skrypt, argumenty); mirror=True -> przełącznik kopiuje cały ruch na port hA (podsłuch).
+ATTACKER_IP = "10.0.0.240/24"
+ATTACKS = {
+    "none": {"procs": [], "mirror": False},
+    "sniff": {"procs": [("sniff.py", ["--iface", "hA-eth0"])], "mirror": True},
+    "forge_out": {"procs": [("feed_forge.py", ["--mode", "outsider"])], "mirror": False},
+    "forge_in": {"procs": [("feed_forge.py", ["--mode", "insider"])], "mirror": False},
+    # łańcuch: podsłuch zdobywa klucz HMAC wysłany bez TLS, fałszerz go używa
+    "forge_sniffed": {"procs": [("sniff.py", ["--iface", "hA-eth0"]),
+                                ("feed_forge.py", ["--mode", "sniffed"])], "mirror": True},
+}
+
+
+def setup_mirror(switch, attacker_port):
+    """OVS: kopia ruchu wchodzącego na każdy port przełącznika -> port napastnika (SPAN)."""
+    ports = [intf.name for intf in switch.intfList() if intf.name not in ("lo", attacker_port)
+             and intf.name.startswith(switch.name + "-")]
+    ids = " ".join(f"-- --id=@p{i} get Port {p}" for i, p in enumerate(ports))
+    src = ",".join(f"@p{i}" for i in range(len(ports)))
+    switch.cmd(f"ovs-vsctl -- --id=@out get Port {attacker_port} {ids} "
+               f"-- --id=@m create Mirror name=spy select_src_port={src} output-port=@out "
+               f"-- set Bridge {switch.name} mirrors=@m")
+
+
 def resolve_variants(args):
     """Zwraca (lista konfiguracji per klient, wspólne cc i fec_k serwera RUDP)."""
     names = args.mix.split(",") if args.mix else [args.variant]
@@ -194,6 +220,14 @@ def parse_args():
     parser.add_argument("--snap-limit", type=int, default=10000,
                         help="Ticki w snapshocie (20 B/tick): 1000~20KB, 10000~200KB, 50000~1MB")
     parser.add_argument("--duration", type=float, default=TEST_DURATION, help="Czas testu (s)")
+
+    # Bezpieczeństwo
+    parser.add_argument("--attack", choices=sorted(ATTACKS), default="none", help="Scenariusz ataku z hosta hA")
+    parser.add_argument("--attack-start", type=float, default=10.0, help="Start ataku po N s testu")
+    parser.add_argument("--tls", action="store_true", help="TLS 1.3 na połączeniach TCP")
+    parser.add_argument("--pw-hash", action="store_true", help="Hasła na serwerze jako scrypt")
+    parser.add_argument("--feed-auth", choices=["none", "hmac", "ed25519"], default="none",
+                        help="Uwierzytelnianie feedu multicast")
 
 
     # Parametry zapisu
@@ -958,6 +992,12 @@ def main():
         "fec_k": RUDP_FEC_K,
         "queue_pkts": QUEUE,
         "snap_limit": args.snap_limit,
+        # bezpieczeństwo
+        "attack": args.attack,
+        "attack_start_s": args.attack_start if args.attack != "none" else "",
+        "tls": int(args.tls),
+        "pw_hash": int(args.pw_hash),
+        "feed_auth": args.feed_auth,
     }
 
     if hasattr(args, 'output_dir') and args.output_dir:
@@ -1013,6 +1053,17 @@ def main():
     env["STONX_FEC_K"] = str(RUDP_FEC_K)
     env["STONX_SNAP_LIMIT"] = str(args.snap_limit)
     env["STONX_HISTORY_FILE"] = str(BASE_DIR / "output.json")   # gen_history.py
+    env["STONX_TLS"] = "1" if args.tls else "0"
+    env["STONX_PW_HASH"] = "1" if args.pw_hash else "0"
+    env["STONX_FEED_AUTH"] = args.feed_auth
+    env["STONX_CERT_DIR"] = str(BASE_DIR / "certs")
+    env["STONX_SERVER_IP"] = SERVER_IP.split("/")[0]
+    if args.tls or args.attack != "none":
+        import security
+        security.gen_certs(BASE_DIR / "certs")   # własne CA + certyfikat serwera (raz)
+    attack = ATTACKS[args.attack]
+    attack_processes = []
+    attack_started = False
 
     net = None
     server_process = None
@@ -1051,6 +1102,8 @@ def main():
             for i in range(1, NUM_CLIENTS + 1)
         ]
 
+        attacker = net.addHost("hA", ip=ATTACKER_IP) if args.attack != "none" else None
+
         switch = net.addSwitch(
             "s1",
             failMode="standalone",
@@ -1078,6 +1131,9 @@ def main():
             max_queue_size=QUEUE,
         )
 
+        if attacker is not None:   # napastnik w tej samej sieci, te same parametry łącza
+            attacker_link = net.addLink(attacker, switch, cls=TCLink, **LINK_NETWORK, max_queue_size=QUEUE)
+
         # 2. Podpinamy fizyczny interfejs eth1 ZA POMOCĄ MININETA
         # Żadnego "os.system(add-port)"! Klasa Intf zrobi to bezpiecznie pod maską.
         ext_intf = "eth1"
@@ -1100,6 +1156,10 @@ def main():
 
         for host in net.hosts:
             setup_multicast(host)
+
+        if attacker is not None and attack["mirror"]:
+            setup_mirror(switch, attacker_link.intf2.name)
+            attacker.cmd("ip link set hA-eth0 promisc on")
         # ----------------------------------------------------
         # DEBUG CLI
         # ----------------------------------------------------
@@ -1250,6 +1310,16 @@ def main():
             if elapsed >= TEST_DURATION:
                 break
 
+            if attacker is not None and not attack_started and elapsed >= args.attack_start:
+                attack_started = True
+                info(f"*** ATAK START: {args.attack} (t={elapsed:.1f}s)\n")
+                for script, script_args in attack["procs"]:
+                    alog = open(run_dir / f"attack_{Path(script).stem}.log", "w", encoding="utf-8")
+                    open_logs.append(alog)
+                    attack_processes.append(attacker.popen(
+                        [VENV_PYTHON, str(BASE_DIR / "attacks" / script), *script_args],
+                        stdout=alog, stderr=alog, env=env))
+
             if now >= next_sample:
                 monitor.sample(
                     elapsed,
@@ -1300,6 +1370,9 @@ def main():
         # ----------------------------------------------------
         # ZATRZYMANIE PROCESÓW
         # ----------------------------------------------------
+
+        for process in attack_processes:   # SIGTERM -> napastnik zapisuje attack_stats.json
+            terminate_process(process, "attacker", timeout=3.0)
 
         for i, process in enumerate(client_processes, start=1):
             terminate_process(
@@ -1414,6 +1487,7 @@ def main():
                 interrupted=interrupted,
                 extra={
                     **rudp_metrics.run_summary(run_dir, events),
+                    **security_metrics.run_summary(run_dir, events),
                     "server_tcp_retrans_segs": tcp_retrans,
                 },
             )

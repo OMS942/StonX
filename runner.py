@@ -22,7 +22,7 @@ def run_tests(num_clients, bw, delay, loss, order_freq=0.5, snap_freq=10, num_ru
     # Przejrzysta nazwa folderu na podstawie parametrów
     exp_name = f"exp_c{num_clients}_bw{bw}_d{delay}_l{loss}_order{order_freq}_snap{snap_freq}"
     for key, value in snapshot_args.items():
-        if value not in (None, ""):
+        if value not in (None, "", False):
             exp_name += f"_{key}{str(value).replace(':', '').replace(',', '+')}"
     base_results_dir = os.path.join(results_root, f"{exp_name}_{timestamp}")
 
@@ -45,7 +45,9 @@ def run_tests(num_clients, bw, delay, loss, order_freq=0.5, snap_freq=10, num_ru
             "--repetition", str(run_id),
         ]
         for key, value in snapshot_args.items():
-            if value not in (None, ""):
+            if value is True:            # flagi typu --tls / --pw-hash
+                cmd.append(f"--{key.replace('_', '-')}")
+            elif value not in (None, "", False):
                 cmd += [f"--{key.replace('_', '-')}", str(value)]
 
         print(f"  -> Uruchamiam powtórzenie {run_id}/{num_runs}...")

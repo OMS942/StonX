@@ -2,6 +2,7 @@ import socket
 import threading
 import time
 import protocol
+import security
 import struct
 import logging
 import csv
@@ -74,6 +75,8 @@ class StonXClient:
 
         self.sock_TCP = None
         self.sock_TCP_snap = None
+        self.tls_ctx = security.client_context() if security.TLS else None
+        self.feed_verifier = None   # ustawiany po MSG_FEED_KEY (STONX_FEED_AUTH != none)
         self.tcp_snap_send_lock = threading.Lock()
         self.tcp_send_lock = threading.Lock()
 
@@ -200,13 +203,29 @@ class StonXClient:
                 m_type, m_len = protocol.unpack_header(data[:5])
                 payload = data[5:5 + m_len]
 
-                if m_type == protocol.MSG_PRICE_UPDATE:
-                    seq, ticker, price, ts = protocol.unpack_price_update(payload)
+                if m_type in (protocol.MSG_PRICE_UPDATE, protocol.MSG_PRICE_AUTH):
+                    if security.FEED_AUTH != "none":
+                        if m_type != protocol.MSG_PRICE_AUTH or self.feed_verifier is None:
+                            self.record_metric("feed_rejected", "price_update", bytes_count=len(data),
+                                               detail=f"unauthenticated;src={addr[0]}")
+                            continue
+                        parsed = self.feed_verifier.verify(payload)
+                        if parsed is None:
+                            self.record_metric("feed_rejected", "price_update", bytes_count=len(data),
+                                               detail=f"bad_tag;src={addr[0]}")
+                            continue
+                        seq, ticker, price, ts = parsed
+                    elif m_type == protocol.MSG_PRICE_UPDATE:
+                        seq, ticker, price, ts = protocol.unpack_price_update(payload)
+                    else:
+                        continue
 
+                    # cena w detail -> security_metrics porównuje z logiem napastnika (sfałszowane ticki)
                     self.record_metric(
                         "receive", "price_update",
                         sequence=seq,
                         bytes_count=len(data),
+                        detail=f"p={price:.6f}",
                     )
                     self.signals.price_update.emit(
                         seq, ticker.decode("ascii"), price, ts
@@ -224,6 +243,7 @@ class StonXClient:
             self.sock_TCP = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.sock_TCP.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.sock_TCP.connect((ip, port))
+            self.sock_TCP = self._wrap_tls(self.sock_TCP, connect_start)
             connect_ms = (
                 time.monotonic_ns() - connect_start
             ) / 1_000_000
@@ -259,11 +279,24 @@ class StonXClient:
             self.log.exception("Connection error")
             self.record_metric("connection_error", "tcp")
 
+    def _wrap_tls(self, sock, connect_start, channel="main"):
+        if self.tls_ctx is None:
+            return sock
+        tls_start = time.monotonic_ns()
+        sock = self.tls_ctx.wrap_socket(sock, server_hostname=security.SERVER_NAME)
+        now = time.monotonic_ns()
+        # handshake TLS 1.3 = 1 RTT ponad połączenie TCP
+        self.record_metric("tls_handshake", "tcp", rtt_ms=(now - tls_start) / 1e6,
+                           detail=f"channel={channel};{sock.version()};{sock.cipher()[0]};"
+                                  f"total_ms={(now - connect_start) / 1e6:.3f}")
+        return sock
+
     def _connect_snapshot_channel(self, ip, port, login, password):
         """Drugie połączenie TCP tylko dla snapshotów (wariant A')."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.connect((ip, port))
+        sock = self._wrap_tls(sock, time.monotonic_ns(), channel="snap")
         message = protocol.pack_login_req(login, password)
         sock.sendall(message)
         self.sock_TCP_snap = sock
@@ -562,6 +595,11 @@ class StonXClient:
                         )
                         if hasattr(self.signals, 'snapshot'):
                             self.signals.snapshot.emit(history, balance, stocks)
+
+                    elif m_type == protocol.MSG_FEED_KEY:
+                        mode, epoch, key = protocol.unpack_feed_key(payload)
+                        self.feed_verifier = security.FeedVerifier(mode, epoch, key)
+                        self.record_metric("receive", "feed_key", bytes_count=total_bytes, detail=mode)
 
                     elif m_type == protocol.MSG_ORDER_RESP:
                         (

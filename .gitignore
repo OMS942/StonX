@@ -14,3 +14,5 @@ results/
 results_rudp/
 *.png
 tcp_ss_raw.txt
+results_sec/
+certs/

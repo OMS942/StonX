@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Serie eksperymentów bezpieczeństwa (S1, S2): atak -> skutek -> obrona -> koszt obrony.
+
+    sudo python runner_sec.py --series S1 --reps 3
+    python runner_sec.py --series all --dry-run
+
+Ataki (run_experiment.ATTACKS) startują z hosta hA po --attack-start s; obrony: --tls, --pw-hash, --feed-auth.
+Ed25519 wymaga pakietu cryptography w venv (pip install cryptography).
+"""
+import argparse
+import itertools
+
+from runner import run_tests
+
+RESULTS_ROOT = "results_sec"
+DURATION = 60
+RUN_OVERHEAD_S = 20
+
+COMMON = dict(order_freq=0.1, duration=DURATION, bw=10, loss=0, queue=100, snap_freq=2, snap_limit=10000)
+
+
+def S1():
+    """Podsłuch: bez TLS wyciekają hasła, zlecenia i saldo; z TLS zostaje wyciek salda w snapshotach RUDP (C2).
+    Koszt TLS + scrypt: handshake, czas logowania, RTT zleceń, CPU - przy RTT 20 i 100 ms."""
+    for tls, v in itertools.product([False, True], ["A", "C2"]):
+        yield dict(num_clients=5, delay="10ms", variant=v, attack="sniff", attack_start=10, tls=tls, pw_hash=tls)
+    for tls, delay, clients in itertools.product([False, True], ["10ms", "50ms"], [5, 20]):
+        yield dict(num_clients=clients, delay=delay, variant="A", tls=tls, pw_hash=tls)
+
+
+def S2():
+    """Fałszowanie feedu: obcy napastnik vs złośliwy klient x brak / HMAC / Ed25519 (TLS włączony),
+    atak łańcuchowy podsłuch -> klucz HMAC -> fałszerstwo (z TLS i bez), koszt znaczników przy 20 klientach."""
+    for auth, attack in itertools.product(["none", "hmac", "ed25519"], ["forge_out", "forge_in"]):
+        yield dict(num_clients=5, delay="10ms", variant="A", attack=attack, attack_start=20, tls=True,
+                   feed_auth=auth)
+    for tls in [False, True]:
+        yield dict(num_clients=5, delay="10ms", variant="A", attack="forge_sniffed", attack_start=20, tls=tls,
+                   feed_auth="hmac")
+    for auth in ["none", "hmac", "ed25519"]:
+        yield dict(num_clients=20, delay="10ms", variant="A", tls=True, feed_auth=auth)
+
+
+SERIES = {f.__name__: f for f in (S1, S2)}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--series", default="S1", help="S1, S2, lista po przecinku albo 'all'")
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--out", default=RESULTS_ROOT)
+    args = ap.parse_args()
+
+    names = list(SERIES) if args.series == "all" else args.series.split(",")
+    total = 0
+    for name in names:
+        configs = list(SERIES[name]())
+        total += len(configs) * args.reps
+        print(f"# {name}: {len(configs)} konfiguracji x {args.reps} powt. - {SERIES[name].__doc__}")
+        for cfg in configs:
+            if args.dry_run:
+                print("   ", cfg)
+            else:
+                run_tests(**COMMON, **cfg, num_runs=args.reps, results_root=f"{args.out}/{name}")
+    print(f"# razem {total} przebiegów, ~{total * (DURATION + RUN_OVERHEAD_S) / 3600:.1f} h")
+
+
+if __name__ == "__main__":
+    main()
