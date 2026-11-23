@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
 
+import sys
+
+# Mininet/VM z locale C: polskie znaki w print/info -> UnicodeEncodeError
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, 'reconfigure'):
+        _s.reconfigure(encoding='utf-8')
+
 from mininet.net import Mininet
 from mininet.node import Host, OVSSwitch,OVSBridge
 from mininet.link import TCLink

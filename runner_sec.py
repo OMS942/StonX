@@ -8,6 +8,13 @@ Ataki (run_experiment.ATTACKS) startują z hosta hA po --attack-start s;
 obrony: --tls, --pw-hash, --feed-auth, --rudp-auth, --rate-limit, --detect. Przed nocą: python smoke_sec.py.
 Ed25519 wymaga pakietu cryptography w venv (pip install cryptography).
 """
+import sys
+
+# Mininet/VM z locale C: polskie znaki w print/info -> UnicodeEncodeError
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, 'reconfigure'):
+        _s.reconfigure(encoding='utf-8')
+
 import argparse
 import itertools
 

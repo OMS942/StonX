@@ -1,4 +1,11 @@
 """Wspólne elementy skryptów napastnika: log zdarzeń i statystyk w $STONX_RUN_DIR, zatrzymanie po SIGTERM."""
+import sys
+
+# Mininet/VM z locale C: polskie znaki w print/info -> UnicodeEncodeError
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, 'reconfigure'):
+        _s.reconfigure(encoding='utf-8')
+
 import csv
 import json
 import os

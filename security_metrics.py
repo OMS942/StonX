@@ -4,6 +4,13 @@
   atk_*   statystyki napastnika (attack_stats.json)
   cli_*   po stronie klientów: czas handshake'u TLS, odrzucone pakiety feedu, przyjęte sfałszowane ticki
 """
+import sys
+
+# Mininet/VM z locale C: polskie znaki w print/info -> UnicodeEncodeError
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, 'reconfigure'):
+        _s.reconfigure(encoding='utf-8')
+
 import csv
 import json
 import statistics

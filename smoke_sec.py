@@ -7,6 +7,13 @@
 Każdy przypadek to krótki przebieg run_experiment.py (30 s, atak od 10 s) i sprawdzenie w metrics.csv,
 czy atak zadziałał bez obrony i czy obrona go zatrzymała. Wyniki w smoke_sec/<przypadek>/.
 """
+import sys
+
+# Mininet/VM z locale C: polskie znaki w print/info -> UnicodeEncodeError
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, 'reconfigure'):
+        _s.reconfigure(encoding='utf-8')
+
 import csv
 import subprocess
 import sys
