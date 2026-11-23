@@ -167,14 +167,14 @@ EARLY_SCRIPTS = {"sniff.py"}
 ATTACKER_IP = "10.0.0.240/24"
 ATTACKS = {
     "none": {"procs": [], "mirror": False},
-    "sniff": {"procs": [("sniff.py", ["--iface", "hA-eth0"])], "mirror": True},
+    "sniff": {"procs": [("sniff.py", ["--iface", "hA-eth1"])], "mirror": True},
     "forge_out": {"procs": [("feed_forge.py", ["--mode", "outsider"])], "mirror": False},
     "forge_in": {"procs": [("feed_forge.py", ["--mode", "insider"])], "mirror": False},
     # łańcuch: podsłuch zdobywa klucz HMAC wysłany bez TLS, fałszerz go używa
-    "forge_sniffed": {"procs": [("sniff.py", ["--iface", "hA-eth0"]),
+    "forge_sniffed": {"procs": [("sniff.py", ["--iface", "hA-eth1"]),
                                 ("feed_forge.py", ["--mode", "sniffed"])], "mirror": True},
     # S3: ataki na RUDP
-    "ack_spoof": {"procs": [("ack_spoof.py", ["--iface", "hA-eth0"])], "mirror": True},
+    "ack_spoof": {"procs": [("ack_spoof.py", ["--iface", "hA-eth1"])], "mirror": True},
     # złośliwy klient: zwykły bot z STONX_CLIENT_OPTACK, ciągle pobiera duże snapshoty przez RUDP
     "optack": {"procs": [("../client.py", ["--order-freq", "0", "--snap-freq", "0.5", "--client-id", "hA",
                                            "--metrics-file", "{run_dir}/hA_events.csv",
@@ -188,9 +188,11 @@ ATTACKS = {
 }
 
 
-def setup_mirror(switch, attacker_port):
-    """OVS: kopia ruchu wchodzącego na każdy port przełącznika -> port napastnika (SPAN)."""
-    ports = [intf.name for intf in switch.intfList() if intf.name not in ("lo", attacker_port)
+def setup_mirror(switch, attacker_port, exclude=()):
+    """OVS: kopia ruchu wchodzącego na każdy port przełącznika -> port napastnika (SPAN).
+    Port wyjściowy mirrora OVS tylko nadaje - ruch, który na niego wchodzi, jest odrzucany. Dlatego napastnik
+    ma dwa interfejsy: hA-eth0 (zwykły, do nadawania) i hA-eth1 (tylko odbiór kopii ruchu)."""
+    ports = [intf.name for intf in switch.intfList() if intf.name not in ("lo", attacker_port, *exclude)
              and intf.name.startswith(switch.name + "-")]
     ids = " ".join(f"-- --id=@p{i} get Port {p}" for i, p in enumerate(ports))
     src = ",".join(f"@p{i}" for i in range(len(ports)))
@@ -1163,6 +1165,8 @@ def main():
 
         if attacker is not None:   # napastnik w tej samej sieci, te same parametry łącza
             attacker_link = net.addLink(attacker, switch, cls=TCLink, **LINK_NETWORK, max_queue_size=QUEUE)
+            # drugi interfejs (hA-eth1) tylko na kopię ruchu z mirrora, bez IP i bez emulacji łącza
+            spy_link = net.addLink(attacker, switch, cls=TCLink) if attack["mirror"] else None
 
         # 2. Podpinamy fizyczny interfejs eth1 ZA POMOCĄ MININETA
         # Żadnego "os.system(add-port)"! Klasa Intf zrobi to bezpiecznie pod maską.
@@ -1188,8 +1192,8 @@ def main():
             setup_multicast(host)
 
         if attacker is not None and attack["mirror"]:
-            setup_mirror(switch, attacker_link.intf2.name)
-            attacker.cmd("ip link set hA-eth0 promisc on")
+            setup_mirror(switch, spy_link.intf2.name, exclude=(attacker_link.intf2.name,))
+            attacker.cmd("ip link set hA-eth1 up promisc on")
         # ----------------------------------------------------
         # DEBUG CLI
         # ----------------------------------------------------

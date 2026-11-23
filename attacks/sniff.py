@@ -13,7 +13,8 @@ import struct
 from common import Attack, protocol, save_loot
 
 ETH_P_ALL = 0x0003
-TLS_CONTENT = {20, 21, 22, 23}   # change_cipher_spec, alert, handshake, application_data
+TLS_CONTENT = {20, 21, 22, 23}
+FEED_KEY_HDR = protocol.ST_HEADER.pack(protocol.MSG_FEED_KEY, 35)   # change_cipher_spec, alert, handshake, application_data
 
 
 def parse_frames(payload):
@@ -71,6 +72,13 @@ class Sniffer(Attack):
             return
         for m_type, body, complete in parse_frames(data):
             self.on_stonx(m_type, body, complete, src, dst, "tcp")
+        # MSG_FEED_KEY idzie zaraz po snapshocie logowania (~200 KB), więc zwykle NIE zaczyna segmentu:
+        # szukamy jego nagłówka w całym segmencie (typ 18, długość 3 + 32 B klucza)
+        pos = data.find(FEED_KEY_HDR)
+        if pos > 0 and len(data) >= pos + len(FEED_KEY_HDR) + 35:
+            body = data[pos + 5: pos + 5 + 35]
+            if body[0] in (1, 2):
+                self.on_stonx(protocol.MSG_FEED_KEY, body, True, src, dst, "tcp")
 
     def on_udp(self, data, src, dst, dport):
         if len(data) < 5:

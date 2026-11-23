@@ -49,10 +49,16 @@ def server_summary(run_dir):
 
 
 def attack_summary(run_dir):
-    try:
-        st = json.loads((Path(run_dir) / "attack_stats.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    """Scala attack_stats_*.json (np. sniff + feed: podsłuch i fałszerz w jednym przebiegu)."""
+    st = {}
+    for p in sorted(Path(run_dir).glob("attack_stats*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if "attack" in st and "attack" in d:
+            d["attack"] = f"{st['attack']}+{d['attack']}"
+        st.update(d)
     return {f"atk_{k}": (";".join(v) if isinstance(v, list) else v) for k, v in st.items()}
 
 

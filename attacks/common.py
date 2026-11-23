@@ -54,9 +54,11 @@ class Attack:
 
     def save(self):
         self.stats["duration_s"] = (time.monotonic_ns() - self.t0) / 1e9
-        with open(RUN_DIR / "attack_stats.json", "w", encoding="utf-8") as f:
+        # osobny plik na skrypt: przy ataku łańcuchowym (sniff + feed_forge) działają dwa naraz
+        tag = self.name.split("_")[0]
+        with open(RUN_DIR / f"attack_stats_{tag}.json", "w", encoding="utf-8") as f:
             json.dump(self.stats, f, indent=2)
-        with open(RUN_DIR / "attack_events.csv", "w", newline="", encoding="utf-8") as f:
+        with open(RUN_DIR / f"attack_events_{tag}.csv", "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f, delimiter=";")
             w.writerow(["timestamp_wall", "timestamp_mono_ns", "event", "detail"])
             w.writerows(self.events)
