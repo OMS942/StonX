@@ -113,7 +113,47 @@ server_metrics = {
     'sec_login_failed': 0,
     'sec_login_ms_total': 0.0,
     'sec_feed_auth_bytes': 0,
+    'sec_rudp_auth': security.RUDP_AUTH,
+    'sec_rudp_ack_rejected': 0,
+    'sec_rudp_req_rejected': 0,
+    'sec_rate_limit': security.RATE_LIMIT,
+    'sec_detect': security.DETECT,
+    'sec_orders_rate_limited': 0,
+    'sec_login_throttled': 0,
+    'sec_conn_refused_banned': 0,
+    'sec_conns_kicked': 0,
 }
+
+# ---- S4: limity i detektor anomalii ----
+ORDER_RATE = float(os.environ.get('STONX_ORDER_RATE', 50))     # zleceń/s na połączenie (bot: 10/s)
+ORDER_BURST = float(os.environ.get('STONX_ORDER_BURST', 100))
+LOGIN_FAIL_RATE, LOGIN_FAIL_BURST = 1.0, 5.0                   # nieudane logowania/s na IP
+ORDER_STATUS_RATE_LIMITED = 9
+conns_by_ip = {}
+conns_lock = threading.Lock()
+login_fail_buckets = {}
+
+
+def kick_ip(ip, feature):
+    """Ban z detektora: zamykamy wszystkie połączenia z tego IP."""
+    with conns_lock:
+        conns = list(conns_by_ip.get(ip, ()))
+    for c in conns:
+        try:
+            c.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    with metrics_lock:
+        server_metrics['sec_conns_kicked'] += len(conns)
+    record_event(direction='RX', transport='SEC', msg_type='ban', size=len(conns), peer=ip, user=feature)
+    log.info(f'BAN {ip} ({feature}), zamknięto {len(conns)} połączeń')
+
+
+if security.DETECT:
+    import security_detect
+    detector = security_detect.Detector(RUN_DIR, on_ban=kick_ip)
+else:
+    detector = None
 
 message_stats = {}
 
@@ -285,6 +325,9 @@ def save_stats():
                 ),
             }
 
+    if detector is not None:
+        data.update(detector.stats)
+
     with open(SERVER_STATS_FILE, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=4, ensure_ascii=False)
 
@@ -437,7 +480,7 @@ def udp_send(sock):
 # ============================================================
 
 
-def rudp_transfer(ip, udp_port, request_id, snap_payload, user):
+def rudp_transfer(ip, udp_port, request_id, snap_payload, user, auth_key=None):
     peer = f'{ip}:{udp_port}'
 
     def on_event(*, direction, msg_type, size, sequence):
@@ -446,7 +489,7 @@ def rudp_transfer(ip, udp_port, request_id, snap_payload, user):
 
     try:
         st = snapshot_udp.run(ip, udp_port, request_id, snap_payload,
-                              snapshot_udp.cc_for(ip), on_event=on_event)
+                              snapshot_udp.cc_for(ip), on_event=on_event, auth_key=auth_key)
     except Exception:
         log.exception('RUDP transfer error')
         with metrics_lock:
@@ -470,6 +513,7 @@ def rudp_transfer(ip, udp_port, request_id, snap_payload, user):
         m['rudp_parity_sent'] += st['parity_sent']
         m['rudp_parity_bytes'] += st['parity_bytes']
         m['rudp_fec_acks'] += st['fec_acks']
+        m['sec_rudp_ack_rejected'] += st.get('ack_rejected', 0)
 
 
 # ============================================================
@@ -479,7 +523,9 @@ def rudp_transfer(ip, udp_port, request_id, snap_payload, user):
 
 def client_handle(conn, addr):
     peer = f'{addr[0]}:{addr[1]}'
+    ip = addr[0]
     authenticated_user = None
+    order_bucket = security.TokenBucket(ORDER_RATE, ORDER_BURST) if security.RATE_LIMIT else None
 
     log.info(f'Client connected via TCP: {peer}')
 
@@ -507,6 +553,9 @@ def client_handle(conn, addr):
         record_event(direction='RX', transport='SEC', msg_type='tls_handshake', size=0,
                      peer=peer, processing_ms=hs_ms)
 
+    with conns_lock:   # po wrap_socket: ban zamyka gniazdo TLS, nie odłączone gniazdo TCP
+        conns_by_ip.setdefault(ip, set()).add(conn)
+
     try:
         while engine.running:
             m_type, payload, message_size = recv_tcp(conn)
@@ -528,7 +577,27 @@ def client_handle(conn, addr):
             if m_type == protocol.MSG_LOGIN_REQ:
                 login, password = protocol.unpack_login_req(payload)
 
+                fail_bucket = None
+                if security.RATE_LIMIT:
+                    fail_bucket = login_fail_buckets.setdefault(
+                        ip, security.TokenBucket(LOGIN_FAIL_RATE, LOGIN_FAIL_BURST))
+                # żeton pobierany PRZED sprawdzeniem hasła (równoległe połączenia nie przejdą obok limitu),
+                # zwracany po udanym logowaniu - limit dotyczy tylko nieudanych prób
+                if fail_bucket is not None and not fail_bucket.take():
+                    # za dużo nieudanych prób z tego IP: odmowa bez liczenia scrypt (tania odpowiedź)
+                    with metrics_lock:
+                        server_metrics['sec_login_throttled'] += 1
+                    if detector is not None:
+                        detector.add(ip, 'login_fail')
+                    send_tcp(conn, protocol.pack_response(1, 1), msg_type=protocol.MSG_RESPONSE, peer=peer)
+                    continue
+
                 ok = engine.authenticate(login, password)
+                if ok and fail_bucket is not None:
+                    fail_bucket.tokens += 1
+                if not ok:
+                    if detector is not None:
+                        detector.add(ip, 'login_fail')
                 auth_ms = (time.monotonic_ns() - started) / 1e6
                 with metrics_lock:
                     server_metrics['sec_login_ok' if ok else 'sec_login_failed'] += 1
@@ -593,6 +662,16 @@ def client_handle(conn, addr):
                         msg_type=protocol.MSG_RESPONSE,
                         peer=peer,
                     )
+                    continue
+
+                if detector is not None:
+                    detector.add(ip, 'orders')
+                if order_bucket is not None and not order_bucket.take():
+                    # ponad limit: tania odmowa bez dotykania silnika (klient i tak zdejmuje zlecenie z kolejki)
+                    with metrics_lock:
+                        server_metrics['sec_orders_rate_limited'] += 1
+                    send_tcp(conn, protocol.pack_order_resp(ORDER_STATUS_RATE_LIMITED, 'StonX', 0.0, 0.0, 0.0),
+                             msg_type=protocol.MSG_ORDER_RESP, peer=peer, user=authenticated_user)
                     continue
 
                 order_type, ticker, amount = protocol.unpack_order_req(payload)
@@ -667,10 +746,15 @@ def client_handle(conn, addr):
                     )
                     continue
 
+                auth_key = protocol.snapshot_req_key(payload) if security.RUDP_AUTH else None
+                if security.RUDP_AUTH and len(auth_key) != 16:   # klient bez klucza -> brak transferu
+                    with metrics_lock:
+                        server_metrics['sec_rudp_req_rejected'] += 1
+                    continue
                 ip = conn.getpeername()[0]
                 threading.Thread(
                     target=rudp_transfer,
-                    args=(ip, udp_port, request_id, snap_payload, authenticated_user),
+                    args=(ip, udp_port, request_id, snap_payload, authenticated_user, auth_key),
                     daemon=True,
                 ).start()
 
@@ -686,6 +770,9 @@ def client_handle(conn, addr):
             and conn in engine.active_clients.get(authenticated_user, set())
         ):
             engine.active_clients[authenticated_user].remove(conn)
+
+        with conns_lock:
+            conns_by_ip.get(ip, set()).discard(conn)
 
         try:
             conn.close()
@@ -706,6 +793,14 @@ def tcp_listen(sock):
             sock.settimeout(1.0)
             conn, addr = sock.accept()
             conn.settimeout(None)
+
+            if detector is not None:
+                if detector.is_banned(addr[0]):   # zbanowany IP: zamknięcie zaraz po accept
+                    with metrics_lock:
+                        server_metrics['sec_conn_refused_banned'] += 1
+                    conn.close()
+                    continue
+                detector.add(addr[0], 'conns')
 
             with metrics_lock:
                 server_metrics['tcp_connections_accepted'] += 1

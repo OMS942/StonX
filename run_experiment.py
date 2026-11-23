@@ -155,6 +155,8 @@ VARIANTS = {
 
 # Ataki (część bezpieczeństwa): skrypty z attacks/ uruchamiane na hoście hA od --attack-start.
 # Wpis: lista (skrypt, argumenty); mirror=True -> przełącznik kopiuje cały ruch na port hA (podsłuch).
+# sniff.py startuje razem z siecią (pasywny obserwator musi widzieć logowanie), pozostałe od --attack-start.
+EARLY_SCRIPTS = {"sniff.py"}
 ATTACKER_IP = "10.0.0.240/24"
 ATTACKS = {
     "none": {"procs": [], "mirror": False},
@@ -164,6 +166,18 @@ ATTACKS = {
     # łańcuch: podsłuch zdobywa klucz HMAC wysłany bez TLS, fałszerz go używa
     "forge_sniffed": {"procs": [("sniff.py", ["--iface", "hA-eth0"]),
                                 ("feed_forge.py", ["--mode", "sniffed"])], "mirror": True},
+    # S3: ataki na RUDP
+    "ack_spoof": {"procs": [("ack_spoof.py", ["--iface", "hA-eth0"])], "mirror": True},
+    # złośliwy klient: zwykły bot z STONX_CLIENT_OPTACK, ciągle pobiera duże snapshoty przez RUDP
+    "optack": {"procs": [("../client.py", ["--order-freq", "0", "--snap-freq", "0.5", "--client-id", "hA",
+                                           "--metrics-file", "{run_dir}/hA_events.csv",
+                                           "--snap-transport", "rudp"])],
+               "mirror": False, "env": {"STONX_CLIENT_OPTACK": "64"}},
+    # S4: dostępność
+    "flood": {"procs": [("flood.py", ["--mode", "orders", "--conns", "4", "--rate", "0"])], "mirror": False},
+    "multiconn": {"procs": [("flood.py", ["--mode", "orders", "--conns", "100", "--rate", "40"])],
+                  "mirror": False},
+    "bruteforce": {"procs": [("flood.py", ["--mode", "bruteforce", "--conns", "20", "--crack-at", "1000"])], "mirror": False},
 }
 
 
@@ -228,6 +242,9 @@ def parse_args():
     parser.add_argument("--pw-hash", action="store_true", help="Hasła na serwerze jako scrypt")
     parser.add_argument("--feed-auth", choices=["none", "hmac", "ed25519"], default="none",
                         help="Uwierzytelnianie feedu multicast")
+    parser.add_argument("--rudp-auth", action="store_true", help="RUDP: nonce w chunkach + ACK z HMAC")
+    parser.add_argument("--rate-limit", action="store_true", help="Token bucket: zlecenia i nieudane logowania")
+    parser.add_argument("--detect", action="store_true", help="Detektor anomalii (CUSUM) z banem IP")
 
 
     # Parametry zapisu
@@ -998,6 +1015,9 @@ def main():
         "tls": int(args.tls),
         "pw_hash": int(args.pw_hash),
         "feed_auth": args.feed_auth,
+        "rudp_auth": int(args.rudp_auth),
+        "rate_limit": int(args.rate_limit),
+        "detect": int(args.detect),
     }
 
     if hasattr(args, 'output_dir') and args.output_dir:
@@ -1056,6 +1076,9 @@ def main():
     env["STONX_TLS"] = "1" if args.tls else "0"
     env["STONX_PW_HASH"] = "1" if args.pw_hash else "0"
     env["STONX_FEED_AUTH"] = args.feed_auth
+    env["STONX_RUDP_AUTH"] = "1" if args.rudp_auth else "0"
+    env["STONX_RATE_LIMIT"] = "1" if args.rate_limit else "0"
+    env["STONX_DETECT"] = "1" if args.detect else "0"
     env["STONX_CERT_DIR"] = str(BASE_DIR / "certs")
     env["STONX_SERVER_IP"] = SERVER_IP.split("/")[0]
     if args.tls or args.attack != "none":
@@ -1207,6 +1230,20 @@ def main():
             str(SERVER_SCRIPT),
         ]
 
+        def start_attack_proc(script, script_args):
+            alog = open(run_dir / f"attack_{Path(script).stem}.log", "w", encoding="utf-8")
+            open_logs.append(alog)
+            attack_processes.append(attacker.popen(
+                [VENV_PYTHON, str((BASE_DIR / "attacks" / script).resolve()),
+                 *[a.format(run_dir=run_dir) for a in script_args]],
+                stdout=alog, stderr=alog, env={**env, **attack.get("env", {})}))
+
+        if attacker is not None:
+            for script, script_args in attack["procs"]:
+                if script in EARLY_SCRIPTS:
+                    start_attack_proc(script, script_args)
+            time.sleep(0.5)
+
         server_process = server.popen(
             server_command,
             stdout=server_log,
@@ -1313,12 +1350,10 @@ def main():
             if attacker is not None and not attack_started and elapsed >= args.attack_start:
                 attack_started = True
                 info(f"*** ATAK START: {args.attack} (t={elapsed:.1f}s)\n")
+                (run_dir / "attack_start.txt").write_text(f"{time.time():.6f}\n")   # granica przed/w trakcie
                 for script, script_args in attack["procs"]:
-                    alog = open(run_dir / f"attack_{Path(script).stem}.log", "w", encoding="utf-8")
-                    open_logs.append(alog)
-                    attack_processes.append(attacker.popen(
-                        [VENV_PYTHON, str(BASE_DIR / "attacks" / script), *script_args],
-                        stdout=alog, stderr=alog, env=env))
+                    if script not in EARLY_SCRIPTS:
+                        start_attack_proc(script, script_args)
 
             if now >= next_sample:
                 monitor.sample(

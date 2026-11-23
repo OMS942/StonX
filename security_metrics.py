@@ -82,10 +82,75 @@ def client_summary(run_dir, events):
     return out
 
 
+ATTACKER_IP = "10.0.0.240"
+
+
+def phase_summary(run_dir, events):
+    """Ofiary: RTT zleceń i snapshoty przed atakiem i w trakcie (granica z attack_start.txt)."""
+    try:
+        t_atk = float((Path(run_dir) / "attack_start.txt").read_text().strip())
+    except (OSError, ValueError):
+        return {}
+    rtt = {"pre": [], "atk": []}
+    cnt = {f"{k}_{ph}": 0 for k in ("order_timeouts", "snap_ok", "snap_abandoned", "snap_timeouts")
+           for ph in ("pre", "atk")}
+    for e in events:
+        t = _num(e.get("timestamp_wall"))
+        if t is None:
+            continue
+        ph = "atk" if t >= t_atk else "pre"
+        ev, mt = e.get("event"), e.get("message_type")
+        if ev == "receive" and mt == "order_resp":
+            x = _num(e.get("rtt_ms"))
+            if x is not None:
+                rtt[ph].append(x)
+        elif ev == "timeout" and mt == "order_req":
+            cnt[f"order_timeouts_{ph}"] += 1
+        elif ev == "receive" and mt == "snapshot_resp" and "kind=full" in (e.get("detail") or ""):
+            cnt[f"snap_ok_{ph}"] += 1
+        elif ev == "snap_abandoned":
+            cnt[f"snap_abandoned_{ph}"] += 1
+        elif ev == "timeout" and mt == "snapshot_req":
+            cnt[f"snap_timeouts_{ph}"] += 1
+    out = {f"cli_{k}": v for k, v in cnt.items()}
+    for ph, xs in rtt.items():
+        out[f"cli_order_rtt_p50_{ph}"] = _p(xs, 50)
+        out[f"cli_order_rtt_p99_{ph}"] = _p(xs, 99)
+        out[f"cli_orders_{ph}"] = len(xs)
+    out["attack_start_wall"] = t_atk
+
+    bans = Path(run_dir) / "security_bans.csv"
+    if bans.exists():
+        with open(bans, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f, delimiter=";"))
+        atk = [float(r["timestamp_wall"]) for r in rows if r["ip"] == ATTACKER_IP]
+        out["det_attacker_banned"] = int(bool(atk))
+        out["det_delay_s"] = min(atk) - t_atk if atk else None
+        out["det_feature"] = next((r["feature"] for r in rows if r["ip"] == ATTACKER_IP), "")
+        out["det_false_bans"] = sum(1 for r in rows if r["ip"] != ATTACKER_IP)
+    return out
+
+
+def cwnd_by_role(run_dir):
+    path = Path(run_dir) / "cwnd_trace.csv"
+    if not path.exists():
+        return {}
+    att, hon = [], []
+    with open(path, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f, delimiter=";"):
+            w = _num(r.get("cwnd"))
+            if w is not None:
+                (att if r.get("peer") == ATTACKER_IP else hon).append(w)
+    return {"atk_cwnd_max": max(att) if att else None, "atk_cwnd_mean": statistics.fmean(att) if att else None,
+            "honest_cwnd_max": max(hon) if hon else None}
+
+
 def run_summary(run_dir, events):
     out = server_summary(run_dir)
     out.update(attack_summary(run_dir))
     out.update(client_summary(run_dir, events))
+    out.update(phase_summary(run_dir, events))
+    out.update(cwnd_by_role(run_dir))
     return out
 
 
@@ -94,7 +159,7 @@ if __name__ == "__main__":
     rd = Path(sys.argv[1])
     evs = []
     for p in sorted(rd.glob("*_events.csv")):
-        if p.name == "server_events.csv":
+        if p.name in ("server_events.csv", "hA_events.csv", "attack_events.csv"):
             continue
         with open(p, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f, delimiter=";"):

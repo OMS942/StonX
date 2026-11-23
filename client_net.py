@@ -1,3 +1,5 @@
+import os
+import secrets
 import socket
 import threading
 import time
@@ -77,6 +79,10 @@ class StonXClient:
         self.sock_TCP_snap = None
         self.tls_ctx = security.client_context() if security.TLS else None
         self.feed_verifier = None   # ustawiany po MSG_FEED_KEY (STONX_FEED_AUTH != none)
+        self.snap_keys = {}         # request_id -> klucz transferu RUDP (STONX_RUDP_AUTH)
+        # S3, złośliwy klient: po każdym chunku potwierdza N kolejnych, jeszcze nieodebranych (optimistic ACK)
+        self.optack = int(os.environ.get("STONX_CLIENT_OPTACK", "0"))
+        self.optack_sent = 0
         self.tcp_snap_send_lock = threading.Lock()
         self.tcp_send_lock = threading.Lock()
 
@@ -335,7 +341,12 @@ class StonXClient:
             request_id = self.next_snapshot_id
             self.next_snapshot_id += 1
             udp_port = self.snap_port if self.snap_transport == "rudp" else 0   # 0 = odpowiedź po TCP
-            message = protocol.pack_snapshot_req(request_id, udp_port, seq_list)
+            key = b""
+            if udp_port and security.RUDP_AUTH:   # klucz transferu idzie w żądaniu po TCP(+TLS)
+                key = secrets.token_bytes(16)
+                self.snap_keys[request_id] = key
+                self.snap_keys.pop(request_id - 256, None)
+            message = protocol.pack_snapshot_req(request_id, udp_port, seq_list, key)
             send_time = time.monotonic_ns()
 
             kind = "nack" if seq_list else "full"   # nack = uzupełnienie luk, full = okresowy snapshot
@@ -389,8 +400,12 @@ class StonXClient:
         rx["last_ns"] = now
         return rx
 
-    def _send_snap_ack(self, rx, tid, idx, addr, flags=0):
-        ack = protocol.pack_snap_ack(tid, idx, flags)
+    def _ack_mac(self, tid, idx, nonce):
+        key = self.snap_keys.get(tid)
+        return security.rudp_mac(key, tid, idx, nonce) if key and nonce else b""
+
+    def _send_snap_ack(self, rx, tid, idx, addr, flags=0, nonce=b""):
+        ack = protocol.pack_snap_ack(tid, idx, flags, self._ack_mac(tid, idx, nonce))
         self.sock_UDP_snap.sendto(ack, addr)
         rx["acks"] += 1
         rx["ack_bytes"] += len(ack)
@@ -450,14 +465,24 @@ class StonXClient:
             if m_type != protocol.MSG_SNAP_DATA:
                 continue
             tid, idx, total, chunk = protocol.unpack_snap_data(data[5:5 + m_len])
+            nonce = b""
+            if security.RUDP_AUTH:
+                nonce, chunk = chunk[:protocol.RUDP_NONCE], chunk[protocol.RUDP_NONCE:]
 
             if tid in self.snap_done:   # spóźniony duplikat (ACK zgubiony / retx po komplecie)
-                self.sock_UDP_snap.sendto(protocol.pack_snap_ack(tid, idx), addr)
+                self.sock_UDP_snap.sendto(protocol.pack_snap_ack(tid, idx, 0, self._ack_mac(tid, idx, nonce)), addr)
                 self.record_metric("snap_dup_late", "snap_data", request_id=tid, sequence=idx,
                                    bytes_count=len(data))
                 continue
             rx = self._snap_rx_get(tid, total)
-            self._send_snap_ack(rx, tid, idx, addr)
+            self._send_snap_ack(rx, tid, idx, addr, nonce=nonce)
+            if self.optack:
+                # nonce przyszłych chunków nie znamy -> z STONX_RUDP_AUTH serwer odrzuci te ACK
+                fake = b"\0" * protocol.RUDP_NONCE if security.RUDP_AUTH else b""
+                for j in range(idx + 1, min(total, idx + 1 + self.optack)):
+                    if j not in rx["parts"]:
+                        self.sock_UDP_snap.sendto(protocol.pack_snap_ack(tid, j, 0, self._ack_mac(tid, j, fake)), addr)
+                        self.optack_sent += 1
             if idx in rx["parts"]:
                 rx["dups"] += 1
                 rx["dup_bytes"] += len(data)
@@ -717,6 +742,8 @@ class StonXClient:
             except Exception:
                 pass
 
+        if self.optack:
+            self.record_metric("optack_total", "snap_ack", bytes_count=self.optack_sent)
         if self.metrics_writer and self.metrics_data:
             self.metrics_writer.writerows(self.metrics_data)
             self.metrics_file.flush()

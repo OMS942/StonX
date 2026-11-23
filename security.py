@@ -4,6 +4,9 @@
   STONX_TLS=1           TLS 1.3 na wszystkich połączeniach TCP (login, zlecenia, snapshot TCP)
   STONX_PW_HASH=1       hasła na serwerze jako scrypt + sól zamiast tekstu jawnego
   STONX_FEED_AUTH=      none | hmac (klucz grupowy, 16 B znacznika) | ed25519 (podpis, 64 B)
+  STONX_RUDP_AUTH=1     RUDP: klucz transferu w SNAPSHOT_REQ (po TLS), losowe nonce w chunku, ACK = HMAC(klucz, tid|idx|nonce)
+  STONX_RATE_LIMIT=1    token bucket na zlecenia (per połączenie) i nieudane logowania (per IP)
+  STONX_DETECT=1        detektor anomalii per IP (CUSUM na cechach ruchu) + ban (security_detect.py)
   STONX_CERT_DIR        katalog z ca.pem, server.pem, server.key (gen_certs())
 """
 import hashlib
@@ -20,6 +23,9 @@ import protocol
 TLS = os.environ.get("STONX_TLS", "0") == "1"
 PW_HASH = os.environ.get("STONX_PW_HASH", "0") == "1"
 FEED_AUTH = os.environ.get("STONX_FEED_AUTH", "none")
+RUDP_AUTH = os.environ.get("STONX_RUDP_AUTH", "0") == "1"
+RATE_LIMIT = os.environ.get("STONX_RATE_LIMIT", "0") == "1"
+DETECT = os.environ.get("STONX_DETECT", "0") == "1"
 CERT_DIR = Path(os.environ.get("STONX_CERT_DIR", Path(__file__).resolve().parent / "certs"))
 SERVER_NAME = "stonx-server"
 
@@ -156,3 +162,42 @@ class FeedVerifier:
             except Exception:
                 return None
         return protocol.unpack_price_update(body[EPOCH.size:])
+
+
+# ============================================================
+# RUDP - UWIERZYTELNIONE ACK
+# ============================================================
+# Samo nonce (jak losowy ISN w TCP) chroni przed napastnikiem spoza ścieżki i przed złośliwym
+# odbiorcą (optimistic ACK - nie zna nonce chunka, którego nie dostał). Napastnik na ścieżce widzi
+# nonce, dlatego ACK jest dodatkowo HMAC-iem z kluczem transferu przesłanym w SNAPSHOT_REQ po TLS.
+
+def rudp_mac(key, tid, idx, nonce):
+    return hmac.new(key, struct.pack("!IH", tid, idx) + nonce, hashlib.sha256).digest()[:protocol.RUDP_MAC]
+
+
+# ============================================================
+# TOKEN BUCKET
+# ============================================================
+
+class TokenBucket:
+    def __init__(self, rate, burst):
+        import time
+        self._time = time.monotonic
+        self.rate, self.burst = rate, burst
+        self.tokens, self.t = float(burst), self._time()
+
+    def _refill(self):
+        now = self._time()
+        self.tokens = min(self.burst, self.tokens + (now - self.t) * self.rate)
+        self.t = now
+
+    def available(self, n=1):
+        self._refill()
+        return self.tokens >= n
+
+    def take(self, n=1):
+        self._refill()
+        if self.tokens >= n:
+            self.tokens -= n
+            return True
+        return False

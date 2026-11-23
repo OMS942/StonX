@@ -26,7 +26,7 @@ class Attack:
     def __init__(self, name):
         self.name = name
         self.running = True
-        self.stats = {"attack": name}
+        self.stats = {"attack": name, "start_wall": time.time()}
         self.lock = threading.Lock()
         self.events = []
         self.t0 = time.monotonic_ns()
@@ -72,7 +72,9 @@ def load_loot():
 
 def tcp_login(login, password, timeout=5.0):
     """Logowanie zwykłym protokołem StonX (napastnik z prawdziwym kontem). Zwraca gniazdo i odebrane wiadomości."""
-    sock = socket.create_connection((SERVER_IP, TCP_PORT), timeout=timeout)
+    src = os.environ.get("STONX_ATTACK_SRC")   # testy lokalne: inny adres 127.0.0.x niż klienci
+    sock = socket.create_connection((SERVER_IP, TCP_PORT), timeout=timeout,
+                                    source_address=(src, 0) if src else None)
     if security.TLS:
         sock = security.client_context().wrap_socket(sock, server_hostname=security.SERVER_NAME)
     sock.sendall(protocol.pack_login_req(login, password))

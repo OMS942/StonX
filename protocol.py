@@ -143,11 +143,17 @@ SNAP_HDR = struct.Struct("!IHH")                       # transfer_id, idx, total
 SNAP_CHUNK = SNAP_MAX_DGRAM - 5 - SNAP_HDR.size        # 1187
 
 
-def pack_snapshot_req(request_id, udp_port, seq_list=None):
+def pack_snapshot_req(request_id, udp_port, seq_list=None, key=b""):
+    """key: klucz transferu RUDP (STONX_RUDP_AUTH) - doklejany na końcu, idzie po TCP(+TLS)."""
     seq_list = seq_list or []
     count = len(seq_list)
-    payload = struct.pack(f"!IHH{count}I", request_id, udp_port, count, *seq_list)
+    payload = struct.pack(f"!IHH{count}I", request_id, udp_port, count, *seq_list) + key
     return _pack_message(MSG_SNAPSHOT_REQ, payload)
+
+
+def snapshot_req_key(data):
+    count = struct.unpack_from("!H", data, 6)[0]
+    return bytes(data[8 + 4 * count:])
 
 
 def unpack_snapshot_req(data):
@@ -156,8 +162,13 @@ def unpack_snapshot_req(data):
     return request_id, udp_port, seq_list
 
 
-def pack_snap_data(tid, idx, total, chunk):
-    return _pack_message(MSG_SNAP_DATA, SNAP_HDR.pack(tid, idx, total) + chunk)
+RUDP_NONCE = 8   # losowe nonce chunka (STONX_RUDP_AUTH): ACK musi je znać -> dowód odbioru
+RUDP_MAC = 8     # obcięty HMAC w ACK
+
+
+def pack_snap_data(tid, idx, total, chunk, nonce=b""):
+    """Z nonce: SNAP_HDR + nonce + chunk (unpack_snap_data zwraca wtedy nonce+chunk jako dane)."""
+    return _pack_message(MSG_SNAP_DATA, SNAP_HDR.pack(tid, idx, total) + nonce + chunk)
 
 
 def unpack_snap_data(payload):
@@ -168,8 +179,8 @@ def unpack_snap_data(payload):
 ACK_FEC_RECOVERED = 1   # flaga: chunk odtworzony z parity (nadawca nie bierze próbki RTT)
 
 
-def pack_snap_ack(tid, idx, flags=0):
-    return _pack_message(MSG_SNAP_ACK, struct.pack("!IHB", tid, idx, flags))
+def pack_snap_ack(tid, idx, flags=0, mac=b""):
+    return _pack_message(MSG_SNAP_ACK, struct.pack("!IHB", tid, idx, flags) + mac)
 
 
 def unpack_snap_ack(payload):
