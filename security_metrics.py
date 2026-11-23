@@ -61,7 +61,8 @@ def client_summary(run_dir, events):
         if e.get("event") == "receive" and e.get("message_type") == "price_update":
             key = (e.get("_client"), e.get("sequence"))
             if key not in first:
-                first[key] = (e.get("detail") or "").removeprefix("p=")
+                d = e.get("detail") or ""
+                first[key] = d[2:] if d.startswith("p=") else d
 
     out = {
         "cli_tls_handshake_ms_mean": statistics.fmean(tls) if tls else None,
