@@ -76,18 +76,34 @@ def S4():
         yield dict(num_clients=clients, delay="10ms", variant="A", pw_hash=True, rate_limit=True, detect=True)
 
 
-SERIES = {f.__name__: f for f in (S1, S2, S3, S4)}
+def R():
+    """Seria uzupełniająca (po nocy 23.11): przy snap_freq=2 i 20 klientach snapshoty (~200 KB) dają ~16 Mb/s
+    na łączu 10 Mb/s -> łącze zapchane już bez obron, koszt TLS/HMAC niewidoczny. Tu snapshoty co 10 s:
+    koszt TLS + scrypt przy 5/20/40 klientach (RTT 20 ms) i 20 klientach (RTT 100 ms), koszt znaczników feedu
+    przy 20 klientach, fałszywe bany detektora bez ataku (10 i 20 klientów, ruch normalny bez zatoru)."""
+    base = dict(variant="A", snap_freq=10)
+    for clients, tls in itertools.product([5, 20, 40], [False, True]):
+        yield dict(base, num_clients=clients, delay="10ms", tls=tls, pw_hash=tls)
+    for tls in [False, True]:
+        yield dict(base, num_clients=20, delay="50ms", tls=tls, pw_hash=tls)
+    for auth in ["none", "hmac", "ed25519"]:
+        yield dict(base, num_clients=20, delay="10ms", tls=True, feed_auth=auth)
+    for clients in [10, 20]:
+        yield dict(base, num_clients=clients, delay="10ms", pw_hash=True, rate_limit=True, detect=True)
+
+
+SERIES = {f.__name__: f for f in (S1, S2, S3, S4, R)}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--series", default="S1", help="S1..S4, lista po przecinku albo 'all'")
+    ap.add_argument("--series", default="S1", help="S1..S4, R (uzupełniająca), lista po przecinku albo 'all' (= S1..S4)")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--out", default=RESULTS_ROOT)
     args = ap.parse_args()
 
-    names = list(SERIES) if args.series == "all" else args.series.split(",")
+    names = ["S1", "S2", "S3", "S4"] if args.series == "all" else args.series.split(",")
     total = 0
     for name in names:
         configs = list(SERIES[name]())

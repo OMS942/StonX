@@ -104,7 +104,7 @@ def phase_summary(run_dir, events):
     try:
         t_atk = float((Path(run_dir) / "attack_start.txt").read_text().strip())
     except (OSError, ValueError):
-        return {}
+        return ban_summary(run_dir, None)   # bez ataku: tylko fałszywe bany detektora
     rtt = {"pre": [], "atk": []}
     cnt = {f"{k}_{ph}": 0 for k in ("order_timeouts", "snap_ok", "snap_abandoned", "snap_timeouts")
            for ph in ("pre", "atk")}
@@ -133,15 +133,24 @@ def phase_summary(run_dir, events):
         out[f"cli_orders_{ph}"] = len(xs)
     out["attack_start_wall"] = t_atk
 
+    out.update(ban_summary(run_dir, t_atk))
+    return out
+
+
+def ban_summary(run_dir, t_atk):
+    """Bany detektora; t_atk=None -> przebieg bez ataku, każdy ban jest fałszywy."""
     bans = Path(run_dir) / "security_bans.csv"
-    if bans.exists():
-        with open(bans, newline="", encoding="utf-8") as f:
-            rows = list(csv.DictReader(f, delimiter=";"))
+    if not bans.exists():
+        return {}
+    with open(bans, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter=";"))
+    false = [r for r in rows if r["ip"] != ATTACKER_IP]
+    out = {"det_false_bans": len(false), "det_false_banned_ips": len({r["ip"] for r in false})}
+    if t_atk is not None:
         atk = [float(r["timestamp_wall"]) for r in rows if r["ip"] == ATTACKER_IP]
         out["det_attacker_banned"] = int(bool(atk))
         out["det_delay_s"] = min(atk) - t_atk if atk else None
         out["det_feature"] = next((r["feature"] for r in rows if r["ip"] == ATTACKER_IP), "")
-        out["det_false_bans"] = sum(1 for r in rows if r["ip"] != ATTACKER_IP)
     return out
 
 
