@@ -24,7 +24,7 @@ FIELD = "Elektronika i Telekomunikacja"
 FACULTY = "Wydział Informatyki, Elektroniki i Telekomunikacji"
 THESIS_KIND = "Projekt inżynierski"
 AUTHOR = "Oliwier Sajdak"
-SUPERVISOR = "dr hab. inż. Jerzy Domrzał"
+SUPERVISOR = "dr hab. inż. Jerzy Domżał"
 
 # tabele bez podpisu w szkicu: pierwszy nagłówek -> podpis
 TABLE_CAPTIONS = {"Typ wiadomości": "Wiadomości protokołu aplikacyjnego",
