@@ -13,6 +13,8 @@ MSG_DISCOVERY_REQ = 8
 MSG_DISCOVERY_RESP = 9
 MSG_ERROR = 10
 MSG_RESPONSE = 11
+MSG_PRICE_UPDATE_FEC = 12   # feed z powtórzeniem: bieżący tick + R poprzednich (STONX_FEED_FEC=rep:R)
+MSG_FEED_PARITY = 13        # feed: parzystość XOR bloku K ticków (STONX_FEED_FEC=xor:K)
 MSG_SNAP_DATA = 14   # wolne numery
 MSG_SNAP_ACK = 15
 MSG_SNAP_PARITY = 16  # FEC XOR dla bloku chunków snapshotu
@@ -95,6 +97,24 @@ def pack_price_update(seq_num, ticker, price, timestamp):
 def unpack_price_update(data):
     seq, ticker, price, ts = ST_PRICE_UPDATE.unpack(data)
     return seq, ticker.rstrip(b'\x00'), price, ts
+
+def pack_price_update_fec(ticks):
+    """Feed z powtórzeniem: ticks = [(seq, ticker, price, ts), ...] rosnąco, ostatni = bieżący."""
+    payload = bytes([len(ticks)]) + b"".join(
+        ST_PRICE_UPDATE.pack(s, t.encode('ascii'), p, ts) for s, t, p, ts in ticks)
+    return _pack_message(MSG_PRICE_UPDATE_FEC, payload)
+
+def unpack_price_update_fec(data):
+    n, size = data[0], ST_PRICE_UPDATE.size
+    return [unpack_price_update(data[1 + i * size:1 + (i + 1) * size]) for i in range(n)]
+
+def pack_feed_parity(block_start, xor_payload):
+    """Parzystość XOR ładunków ST_PRICE_UPDATE ticków block_start..block_start+K-1."""
+    return _pack_message(MSG_FEED_PARITY, struct.pack("!I", block_start) + bytes(xor_payload))
+
+def unpack_feed_parity(data):
+    (start,) = struct.unpack_from("!I", data, 0)
+    return start, data[4:]
 
 def pack_discovery_req():
     return ST_HEADER.pack(MSG_DISCOVERY_REQ, 0)

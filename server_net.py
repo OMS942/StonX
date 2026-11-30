@@ -78,6 +78,9 @@ server_metrics = {
     'udp_messages_sent': 0,
     'udp_feed_messages_sent': 0,
     'udp_feed_bytes_sent': 0,
+    'feed_fec': '',             # none | rep:R | xor:K (STONX_FEED_FEC)
+    'feed_fec_bytes': 0,        # narzut FEC feedu: powtórzone ticki albo pakiety parzystości
+    'feed_parity_sent': 0,
     'tcp_messages_received': 0,
     'tcp_messages_sent': 0,
     'price_updates_sent': 0,
@@ -436,15 +439,52 @@ def udp_listen(sock):
 # ============================================================
 
 
+def parse_feed_fec(spec):
+    """STONX_FEED_FEC: none | rep:R (tick + R poprzednich w datagramie) | xor:K (parzystość co K ticków)."""
+    mode, _, n = (spec or 'none').partition(':')
+    if mode not in ('rep', 'xor') or not n.isdigit() or int(n) < 1:
+        return 'none', 0
+    if feed_signer.mode != 'none':
+        log.warning('STONX_FEED_FEC=%s pominięte: FEC feedu nie łączy się z uwierzytelnieniem feedu', spec)
+        return 'none', 0
+    return mode, int(n)
+
+
+FEED_FEC_MODE, FEED_FEC_N = parse_feed_fec(os.environ.get('STONX_FEED_FEC', 'none'))
+server_metrics['feed_fec'] = f'{FEED_FEC_MODE}:{FEED_FEC_N}' if FEED_FEC_N else 'none'
+FEED_TICK_BYTES = 5 + protocol.ST_PRICE_UPDATE.size   # 30 B: datagram z jednym tickiem
+
+
 def udp_send(sock):
+    window = []          # rep:R - ostatnie R+1 ticków
+    parity = None        # xor:K - XOR ładunków bieżącego bloku
     while engine.running:
         try:
             started = time.monotonic_ns()
 
             seq, ticker, price, ts = engine.update_price()
-            message = feed_signer.pack(seq, ticker, price, ts)
+            if FEED_FEC_MODE == 'rep':
+                window = (window + [(seq, ticker, price, ts)])[-(FEED_FEC_N + 1):]
+                message = protocol.pack_price_update_fec(window)
+                msg_type = protocol.MSG_PRICE_UPDATE_FEC
+            else:
+                message = feed_signer.pack(seq, ticker, price, ts)
+                msg_type = protocol.MSG_PRICE_UPDATE if feed_signer.mode == 'none' else protocol.MSG_PRICE_AUTH
 
             sock.sendto(message, (MCAST_GRP, PORT_UDP))
+
+            # xor:K - po ostatnim ticku bloku [K*b, K*b+K-1] wysyłamy jego parzystość
+            par_msg = None
+            if FEED_FEC_MODE == 'xor':
+                body = message[5:]
+                if seq % FEED_FEC_N == 0:
+                    parity = bytearray(body)
+                elif parity is not None:
+                    parity = bytearray(a ^ b for a, b in zip(parity, body))
+                if parity is not None and seq % FEED_FEC_N == FEED_FEC_N - 1:
+                    par_msg = protocol.pack_feed_parity(seq - FEED_FEC_N + 1, parity)
+                    sock.sendto(par_msg, (MCAST_GRP, PORT_UDP))
+                    parity = None
 
             processing_ms = (
                 time.monotonic_ns() - started
@@ -453,17 +493,25 @@ def udp_send(sock):
             record_event(
                 direction='TX',
                 transport='UDP',
-                msg_type=protocol.MSG_PRICE_UPDATE if feed_signer.mode == 'none' else protocol.MSG_PRICE_AUTH,
+                msg_type=msg_type,
                 size=len(message),
                 peer=f'{MCAST_GRP}:{PORT_UDP}',
                 sequence=seq,
                 processing_ms=processing_ms,
             )
+            if par_msg is not None:
+                record_event(direction='TX', transport='UDP', msg_type=protocol.MSG_FEED_PARITY,
+                             size=len(par_msg), peer=f'{MCAST_GRP}:{PORT_UDP}', sequence=seq - FEED_FEC_N + 1)
 
             with metrics_lock:
-                server_metrics['udp_feed_messages_sent'] += 1
-                server_metrics['udp_feed_bytes_sent'] += len(message)
+                server_metrics['udp_feed_messages_sent'] += 1 + (par_msg is not None)
+                server_metrics['udp_feed_bytes_sent'] += len(message) + (len(par_msg) if par_msg else 0)
                 server_metrics['price_updates_sent'] += 1
+                if FEED_FEC_MODE == 'rep':       # narzut FEC liczony osobno od danych użytecznych
+                    server_metrics['feed_fec_bytes'] += len(message) - FEED_TICK_BYTES
+                elif par_msg is not None:
+                    server_metrics['feed_fec_bytes'] += len(par_msg)
+                    server_metrics['feed_parity_sent'] += 1
                 if feed_signer.mode != 'none':   # narzut uwierzytelnienia: epoka + znacznik
                     server_metrics['sec_feed_auth_bytes'] += len(message) - 30
 

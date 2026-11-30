@@ -31,6 +31,7 @@ import psutil
 import argparse
 
 import rudp_metrics
+import feed_metrics
 import security_metrics
 
 setLogLevel('info')
@@ -251,6 +252,10 @@ def parse_args():
     parser.add_argument("--pw-hash", action="store_true", help="Hasła na serwerze jako scrypt")
     parser.add_argument("--feed-auth", choices=["none", "hmac", "ed25519"], default="none",
                         help="Uwierzytelnianie feedu multicast")
+    parser.add_argument("--feed-fec", type=str, default="none",
+                        help="FEC strumienia cen: none | rep:R (tick + R poprzednich) | xor:K (parzystość co K)")
+    parser.add_argument("--no-feed-nack", action="store_true",
+                        help="Klienci nie uzupełniają luk w feedzie (wariant odniesienia serii F)")
     parser.add_argument("--rudp-auth", action="store_true", help="RUDP: nonce w chunkach + ACK z HMAC")
     parser.add_argument("--rate-limit", action="store_true", help="Token bucket: zlecenia i nieudane logowania")
     parser.add_argument("--detect", action="store_true", help="Detektor anomalii (CUSUM) z banem IP")
@@ -1025,6 +1030,8 @@ def main():
         "pw_hash": int(args.pw_hash),
         "feed_auth": args.feed_auth,
         "rudp_auth": int(args.rudp_auth),
+        "feed_fec": args.feed_fec,
+        "feed_nack": int(not args.no_feed_nack),
         "rate_limit": int(args.rate_limit),
         "detect": int(args.detect),
     }
@@ -1086,6 +1093,8 @@ def main():
     env["STONX_PW_HASH"] = "1" if args.pw_hash else "0"
     env["STONX_FEED_AUTH"] = args.feed_auth
     env["STONX_RUDP_AUTH"] = "1" if args.rudp_auth else "0"
+    env["STONX_FEED_FEC"] = args.feed_fec
+    env["STONX_FEED_NACK"] = "0" if args.no_feed_nack else "1"
     env["STONX_RATE_LIMIT"] = "1" if args.rate_limit else "0"
     env["STONX_DETECT"] = "1" if args.detect else "0"
     env["STONX_CERT_DIR"] = str(BASE_DIR / "certs")
@@ -1534,6 +1543,7 @@ def main():
                 extra={
                     **rudp_metrics.run_summary(run_dir, events),
                     **security_metrics.run_summary(run_dir, events),
+                    **feed_metrics.run_summary(run_dir, events),
                     "server_tcp_retrans_segs": tcp_retrans,
                 },
             )

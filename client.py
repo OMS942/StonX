@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 import argparse
@@ -10,6 +11,9 @@ from candle import TickAggregator, CandleAggregator
 from client_net import StonXClient
 from client_state import ClientState
 
+# NACK luk w feedzie (STONX_FEED_NACK=0 -> luki nie są uzupełniane; wariant odniesienia serii F)
+FEED_NACK = os.environ.get("STONX_FEED_NACK", "1") != "0"
+
 
 class FastAppCLI:
     def __init__(self, client: StonXClient, client_state: ClientState, args):
@@ -21,6 +25,7 @@ class FastAppCLI:
         self.buffered_ticks = []
         self.last_seq = 0
         self.history = {}
+        self.delivered_any = False
         self.lock = threading.RLock()
 
         self.running = True
@@ -125,13 +130,16 @@ class FastAppCLI:
                 lost_packets=missing,
                 detail=f"previous_seq={self.last_seq}",
             )
-            self.syncing = True
-            self.client.get_snapshot(list(range(self.last_seq + 1, seq)))
-            self.buffered_ticks.append((seq, ticker, price, ts))
-            return
+            if FEED_NACK:
+                self.syncing = True
+                self.client.get_snapshot(list(range(self.last_seq + 1, seq)))
+                self.buffered_ticks.append((seq, ticker, price, ts))
+                return
+            # bez NACK (STONX_FEED_NACK=0): luka zostaje, aplikacja idzie dalej
 
         self.last_seq = seq
         self.history[seq] = (ts, price)
+        self._delivered(seq, ts, "feed")
 
         # Liczymy świece tylko jeśli włączone
         if self.enable_candles:
@@ -140,6 +148,12 @@ class FastAppCLI:
                 closed_candle = self.one_sec.closed[-1]
                 self.one_min.on_candle(closed_candle)
                 self.last_len_sec = len(self.one_sec.closed)
+
+    def _delivered(self, seq, ts, via):
+        """Tick trafił do aplikacji w kolejności: wiek = teraz - znacznik serwera (wspólny zegar w Mininecie)."""
+        self.delivered_any = True
+        self.client.record_metric(event="tick_delivered", message_type=via, sequence=seq,
+                                  detail=f"{(time.time() - ts) * 1000.0:.1f}")
 
     def handle_snapshot(self, history, _balance, _stocks):
         for ts, price, seq in history:
@@ -150,8 +164,11 @@ class FastAppCLI:
             self.last_seq = min(self.history) - 1
 
         # przesuwamy last_seq tylko przez ciągłe seq
+        first = self.last_seq == 0 or not self.delivered_any
         while self.last_seq + 1 in self.history:
             self.last_seq += 1
+            if not first:   # snapshot po zalogowaniu to historia, nie dostarczenie feedu
+                self._delivered(self.last_seq, self.history[self.last_seq][0], "snapshot")
 
         if self.enable_candles:
             self.one_sec = TickAggregator(1)
