@@ -2,7 +2,7 @@
 """Praca w Wordzie wg szablonu AGH: strona tytułowa z .doc uczelni + treść szkicu (eksport .docx z dokumentu).
 
     python praca/make_docx.py --body szkic.docx --title strona_tytulowa.doc [--out praca/praca_inzynierska.docx]
-                              [--autor "Imię Nazwisko"] [--opiekun "dr inż. ..."] [--pdf podglad.pdf]
+                              [--autor ...] [--opiekun ...]  (domyślnie dane ze strony tytułowej) [--pdf podglad.pdf]
 
 Składa dokument w Wordzie (COM, pywin32), więc wymaga Windows z MS Word. Formatowanie jak w szablonie LaTeX AGH:
 Times 12 pt, interlinia 1,1, marginesy 2/2 cm + 1 cm na oprawę (lustrzane), 2,5 cm góra/dół, rozdział od nowej
@@ -19,11 +19,15 @@ from pathlib import Path
 import win32com.client as win32
 
 TITLE_PL = "Analiza wydajności i bezpieczeństwa systemu klient–serwer w warunkach emulowanej sieci komputerowej"
-TITLE_EN = "Performance and security analysis of a client–server system in an emulated computer network"
+TITLE_EN = "Analysis of performance and security of a client-server system in an emulated computer network"
 FIELD = "Elektronika i Telekomunikacja"
+FACULTY = "Wydział Informatyki, Elektroniki i Telekomunikacji"
+THESIS_KIND = "Projekt inżynierski"
+AUTHOR = "Oliwier Sajdak"
+SUPERVISOR = "dr hab. inż. Jerzy Domrzał"
 
 # tabele bez podpisu w szkicu: pierwszy nagłówek -> podpis
-TABLE_CAPTIONS = {"Typ wiadomości": "Wiadomości protokołu aplikacyjnego StonX",
+TABLE_CAPTIONS = {"Typ wiadomości": "Wiadomości protokołu aplikacyjnego",
                   "Wariant|Transport snapshotu": "Porównywane warianty przesyłania snapshotów",
                   "Seria": "Serie eksperymentów E0–E7"}
 # równania ze szkicu (LaTeX w bloku kodu) -> format liniowy Worda
@@ -155,6 +159,8 @@ def build(body, title_doc, out, autor, opiekun, pdf):
         replace_all(doc, "<Tytuł pracy w języku polskim albo angielskim>", TITLE_EN)
         replace_all(doc, "<nazwa kierunku>", FIELD)
         replace_all(doc, "<rok kalendarzowy>", "2026")
+        replace_all(doc, "Wydział Informatyki", FACULTY)
+        replace_all(doc, "Projekt dyplomowy", THESIS_KIND)
         if autor:
             replace_all(doc, "<imiona i nazwisko dyplomantów>", autor)
             if "," not in autor:
@@ -424,8 +430,8 @@ def main():
     ap.add_argument("--body", required=True, help="eksport szkicu do .docx (menu dokumentu -> Export -> Word)")
     ap.add_argument("--title", required=True, help="strona_tytulowa_pracy_inżynierskiej.doc")
     ap.add_argument("--out", default=str(here / "praca_inzynierska.docx"))
-    ap.add_argument("--autor")
-    ap.add_argument("--opiekun")
+    ap.add_argument("--autor", default=AUTHOR)
+    ap.add_argument("--opiekun", default=SUPERVISOR)
     ap.add_argument("--pdf")
     a = ap.parse_args()
     build(a.body, a.title, Path(a.out).resolve(), a.autor, a.opiekun, a.pdf)
