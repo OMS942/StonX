@@ -6,9 +6,11 @@
 f1_feed_loss.png  - strata rezydualna i P99 wieku ticka w funkcji strat (F1, RTT 20 ms),
 f2_feed_cost.png  - narzut bajtów na tick przy 2% strat (F1) i wiek naprawionych ticków w funkcji RTT (F2).
 Wartości = średnia z powtórzeń; słupki błędu / pasy = min-max. Tabela z liczbami: f_feed_table.csv.
+Kolumny feed_* przeliczamy z surowych *_events.csv bieżącą wersją feed_metrics.py (metrics.csv zostaje bez zmian).
 """
 import argparse
 import glob
+import sys
 from pathlib import Path
 
 import matplotlib
@@ -18,6 +20,9 @@ import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from make_figures import INK, MUTED, style  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import feed_metrics  # noqa: E402
 
 ORDER = ["brak", "NACK", "R3", "X4"]
 COLOR = {"brak": "#8a8a8a", "NACK": "#2a78d6", "R3": "#eb6834", "X4": "#1baf7a"}
@@ -29,6 +34,9 @@ def load(results):
     rows = []
     for p in glob.glob(f"{results}/*/*/run_*/metrics.csv"):
         df = pd.read_csv(p, sep=";")
+        rd = Path(p).parent
+        for k, v in feed_metrics.run_summary(rd, feed_metrics.load_events(rd)).items():
+            df[k] = v
         df["series"] = Path(p).parts[-4]
         rows.append(df)
     d = pd.concat(rows, ignore_index=True)
@@ -37,6 +45,7 @@ def load(results):
     d.loc[d["feed_nack"] == 0, "fv"] = "brak"
     d.loc[fec.str.startswith("rep"), "fv"] = "R3"
     d.loc[fec.str.startswith("xor"), "fv"] = "X4"
+    d = d.copy()
     ticks = d["feed_ticks_sent"].clip(lower=1)
     # narzut na tick: FEC (raz na multicast) + odpowiedzi NACK (osobno dla każdego klienta, po TCP)
     d["fec_b_per_tick"] = d["feed_fec_bytes"].fillna(0) / ticks
@@ -67,7 +76,8 @@ def fig_loss(d, out):
     a1.set_title("Strata widoczna dla aplikacji", fontsize=9, color=INK, loc="left")
     a1.legend(fontsize=6.5, loc="upper left")
     a2.set_xlabel("straty na łączu [%]")
-    a2.set_ylabel("wiek ticka, P99 [ms]")
+    a2.set_yscale("log")
+    a2.set_ylabel("wiek ticka, P99 [ms] (skala log.)")
     a2.set_title("Opóźnienie wydania ticka (P99)", fontsize=9, color=INK, loc="left")
     fig.tight_layout()
     fig.savefig(out / "f1_feed_loss.png")
@@ -87,7 +97,8 @@ def fig_cost(d, out):
     for x, f, n in zip(xs, fec, nack):
         a1.text(x, 30 + f + n + 2, f"{30 + f + n:.0f}", ha="center", fontsize=7, color=INK)
     a1.set_xticks(list(xs), ["bez\nnaprawy", "NACK", "R=3", "XOR\nK=4"])
-    a1.set_ylabel("bajty na tick")
+    a1.set_ylim(0, max(30 + f + n for f, n in zip(fec, nack)) * 1.18)
+    a1.set_ylabel("bajty na tick (nadawane przez serwer)")
     a1.set_title("Koszt na tick przy 2% strat", fontsize=9, color=INK, loc="left")
     a1.legend(fontsize=6.5, loc="upper left")
 

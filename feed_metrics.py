@@ -9,7 +9,9 @@ Z klientów (*_events.csv, zdarzenia tick_delivered / fec_recovered / feed_gap_d
   - feed_nack_*           żądania uzupełnienia luk i ich koszt (bajty odpowiedzi, RTT),
   - feed_age_p50/p95/p99  wiek ticka w chwili wydania aplikacji = czas od wygenerowania na serwerze
                           (wspólny zegar hostów w Mininecie); osobno dla ticków naprawionych.
-Pierwsze WARMUP_S sekund każdego klienta pomijamy (logowanie i snapshot startowy).
+Pomijamy start klienta: pierwsze WARMUP_S sekund od pierwszego zdarzenia ORAZ SETTLE_S sekund od pierwszego
+dostarczonego ticka. Przy stratach logowanie po TCP potrafi trwać kilka sekund (retransmisje), a ticki zebrane w tym
+czasie są wydawane naraz po snapshocie startowym - ich wiek mierzy logowanie, a nie naprawę strat.
 
     python feed_metrics.py <run_dir>
 """
@@ -20,6 +22,7 @@ from collections import defaultdict
 from pathlib import Path
 
 WARMUP_S = 5.0
+SETTLE_S = 2.0
 TICK_BYTES = 30   # datagram z jednym tickiem: nagłówek 5 B + ST_PRICE_UPDATE 25 B
 
 
@@ -74,18 +77,22 @@ def client_part(events):
     nack_rtt, age_all, age_fec, age_nack = [], [], [], []
 
     for rows in by_client.values():
-        t0 = min((_float(r.get("timestamp_wall")) or 0) for r in rows) if rows else 0
+        ts_all = [_float(r.get("timestamp_wall")) or 0 for r in rows]
+        ts_deliv = [_float(r.get("timestamp_wall")) or 0 for r in rows if r.get("event") == "tick_delivered"]
+        start = max(min(ts_all) + WARMUP_S, (min(ts_deliv) + SETTLE_S) if ts_deliv else 0) if rows else 0
         rec_seqs = set()
         seqs = set()
         ages = []
         for r in rows:
             ev = r.get("event")
             t = _float(r.get("timestamp_wall")) or 0
+            if t < start:
+                continue
             if ev == "fec_recovered":
                 rec_seqs.add(r.get("sequence"))
             elif ev == "fec_unrecoverable":
                 unrecoverable += 1
-            elif ev == "feed_gap_detected" and t - t0 >= WARMUP_S:
+            elif ev == "feed_gap_detected":
                 gaps += 1
                 gap_ticks += int(_float(r.get("lost_packets")) or 0)
             elif ev == "send" and r.get("message_type") == "snapshot_req" and "kind=nack" in (r.get("detail") or ""):
@@ -95,7 +102,7 @@ def client_part(events):
                 nack_bytes += int(_float(r.get("bytes")) or 0)
                 if _float(r.get("rtt_ms")) is not None:
                     nack_rtt.append(_float(r.get("rtt_ms")))
-            elif ev == "tick_delivered" and t - t0 >= WARMUP_S:
+            elif ev == "tick_delivered":
                 seq = r.get("sequence")
                 age = _float(r.get("detail"))
                 seqs.add(int(seq))
@@ -148,15 +155,20 @@ def run_summary(run_dir, events):
     return out
 
 
-if __name__ == "__main__":
-    rd = Path(sys.argv[1])
+def load_events(run_dir):
+    """Zdarzenia klientów z *_events.csv katalogu przebiegu (do ponownego przeliczenia metryk)."""
     evs = []
-    for p in sorted(rd.glob("*_events.csv")):
+    for p in sorted(Path(run_dir).glob("*_events.csv")):
         if p.name in ("server_events.csv", "hA_events.csv", "attack_events.csv"):
             continue
         with open(p, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f, delimiter=";"):
                 row["_client"] = p.stem
                 evs.append(row)
-    for k, v in run_summary(rd, evs).items():
+    return evs
+
+
+if __name__ == "__main__":
+    rd = Path(sys.argv[1])
+    for k, v in run_summary(rd, load_events(rd)).items():
         print(f"{k:28s} {v}")
