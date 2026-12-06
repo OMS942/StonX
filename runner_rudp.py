@@ -88,8 +88,24 @@ def E7():
                    snap_limit=limit, variant=v)
 
 
-SERIES = {f.__name__: f for f in (E0, E1, E2, E3, E4, E5, E6, E7)}
-ORDER = ["E0", "E2", "E1", "E3", "E4", "E7", "E5", "E6"]
+def E8():
+    """Linie odniesienia dla bufferbloat (warunki E2, kolejka 1000): fq_codel na wąskim gardle i TCP BBR.
+
+    Pytanie: czy to samo co daje C2 (krótka kolejka) osiąga się bez własnego transportu - w sieci (AQM)
+    albo w jądrze (BBR). fq_codel izoluje przepływy, więc powinien pomóc A2, ale nie A (HOL w jednym połączeniu).
+    Przy --aqm całe opóźnienie leży na łączach klientów (RTT jak w E2); przebiegi tylko z BBR mają topologię E2.
+    Punkt odniesienia bez AQM i z CUBIC: A, A2, C2 z E2 (5 klientów, kolejka 1000).
+    """
+    base = dict(num_clients=5, bw=10, delay="10ms", loss=0, snap_freq=1, queue=1000, snap_limit=10000)
+    for v in ["A", "A2", "C2"]:
+        yield dict(base, variant=v, aqm="fq_codel")
+    for v in ["A", "A2"]:
+        yield dict(base, variant=v, tcp_cc="bbr")
+    yield dict(base, variant="A2", aqm="fq_codel", tcp_cc="bbr")
+
+
+SERIES = {f.__name__: f for f in (E0, E1, E2, E3, E4, E5, E6, E7, E8)}
+ORDER = ["E0", "E2", "E1", "E3", "E4", "E7", "E5", "E6", "E8"]
 
 
 def main():

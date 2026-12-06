@@ -259,6 +259,11 @@ def parse_args():
     parser.add_argument("--rudp-auth", action="store_true", help="RUDP: nonce w chunkach + ACK z HMAC")
     parser.add_argument("--rate-limit", action="store_true", help="Token bucket: zlecenia i nieudane logowania")
     parser.add_argument("--detect", action="store_true", help="Detektor anomalii (CUSUM) z banem IP")
+    # linie odniesienia dla bufferbloat (seria E8)
+    parser.add_argument("--aqm", choices=["none", "fq_codel"], default="none",
+                        help="AQM na wyjściu serwera (wąskie gardło snapshotów); fq_codel wymaga loss=0")
+    parser.add_argument("--tcp-cc", type=str, default="",
+                        help="Sterowanie przeciążeniem TCP na wszystkich hostach, np. bbr, cubic (domyślnie jądra)")
 
 
     # Parametry zapisu
@@ -266,6 +271,36 @@ def parse_args():
                         help="Ścieżka do folderu, w którym zapisane zostaną wyniki")
 
     return parser.parse_args()
+
+def setup_aqm(host, intf, bw_mbit, limit, kind):
+    """Zastępuje kolejkę TCLink (htb + netem z limitem) na wyjściu hosta przez htb + fq_codel.
+
+    htb ogranicza przepływność jak w TCLink, więc kolejka tworzy się w liściu fq_codel: osobna kolejka na
+    przepływ (zlecenia nie stoją za snapshotami innego połączenia) i CoDel (odrzuca, gdy pakiet czeka > 5 ms).
+    """
+    cmds = [
+        f"tc qdisc del dev {intf} root",
+        f"tc qdisc add dev {intf} root handle 5: htb default 1",
+        f"tc class add dev {intf} parent 5: classid 5:1 htb rate {bw_mbit}mbit",
+        f"tc qdisc add dev {intf} parent 5:1 handle 10: {kind} limit {limit}",
+    ]
+    for c in cmds:
+        out = host.cmd(c + " 2>&1").strip()
+        if out and not c.startswith("tc qdisc del"):
+            raise SystemExit(f"--aqm: '{c}' -> {out}")
+    info(host.cmd(f"tc qdisc show dev {intf}"))
+
+
+def setup_tcp_cc(hosts, cc):
+    """Ustawia sterowanie przeciążeniem TCP w przestrzeni nazw każdego hosta (sysctl jest per netns)."""
+    os.system(f"modprobe tcp_{cc} 2>/dev/null")
+    for h in hosts:
+        h.cmd(f"sysctl -w net.ipv4.tcp_congestion_control={cc}")
+        got = h.cmd("sysctl -n net.ipv4.tcp_congestion_control").strip()
+        if got != cc:
+            raise SystemExit(f"--tcp-cc {cc}: host {h.name} ma '{got}' "
+                             f"(dostępne: {h.cmd('sysctl -n net.ipv4.tcp_available_congestion_control').strip()})")
+
 
 def half_delay(delay):
     if delay.endswith("ms"):
@@ -1034,7 +1069,11 @@ def main():
         "feed_nack": int(not args.no_feed_nack),
         "rate_limit": int(args.rate_limit),
         "detect": int(args.detect),
+        "aqm": args.aqm,
+        "tcp_cc": args.tcp_cc or "default",
     }
+    if args.aqm != "none" and args.loss:
+        raise SystemExit("--aqm: łącze serwera nie ma netem, więc straty byłyby tylko na łączach klientów; użyj --loss 0")
 
     if hasattr(args, 'output_dir') and args.output_dir:
         run_dir = Path(args.output_dir)
@@ -1154,6 +1193,12 @@ def main():
 
         LINK_NETWORK = NETWORK.copy()
         LINK_NETWORK["delay"] = half_delay(NETWORK["delay"])
+        SERVER_LINK = LINK_NETWORK
+        if args.aqm != "none":
+            # całe opóźnienie na łączach klientów (RTT bez zmian = 2 x delay), żeby na wyjściu serwera
+            # zamiast netem mogło stać htb + fq_codel (netem z opóźnieniem trzymałby kolejkę u siebie)
+            LINK_NETWORK = dict(NETWORK, delay=NETWORK["delay"])
+            SERVER_LINK = dict(NETWORK, delay="0ms")
 
         for client in clients:
             net.addLink(
@@ -1164,11 +1209,11 @@ def main():
                 max_queue_size=QUEUE,
             )
 
-        net.addLink(
+        server_link = net.addLink(
             server,
             switch,
             cls=TCLink,
-            **LINK_NETWORK,
+            **SERVER_LINK,
             max_queue_size=QUEUE,
         )
 
@@ -1199,6 +1244,15 @@ def main():
 
         for host in net.hosts:
             setup_multicast(host)
+
+        server_intf = server_link.intf1.name
+        if args.aqm != "none":
+            setup_aqm(server, server_intf, NETWORK["bw"], QUEUE, args.aqm)
+        if args.tcp_cc:
+            setup_tcp_cc(net.hosts, args.tcp_cc)
+        with open(run_dir / "tc_qdisc_start.txt", "w") as f:
+            f.write(server.cmd(f"tc -s qdisc show dev {server_intf}"))
+            f.write(server.cmd("sysctl net.ipv4.tcp_congestion_control"))
 
         if attacker is not None and attack["mirror"]:
             setup_mirror(switch, spy_link.intf2.name, exclude=(attacker_link.intf2.name,))
@@ -1434,6 +1488,12 @@ def main():
                 process,
                 f"h{i}",
             )
+
+        try:   # zajętość i straty kolejki na wyjściu serwera (backlog, dropped, dla fq_codel też drop_overlimit/ecn)
+            with open(run_dir / "tc_qdisc_end.txt", "w") as f:
+                f.write(server.cmd(f"tc -s qdisc show dev {server_intf}"))
+        except Exception as e:
+            info(f"*** tc -s qdisc: {e}\n")
 
         try:
             tcp_retrans = (rudp_metrics.tcp_retrans_segs(server.cmd("cat /proc/net/snmp"))

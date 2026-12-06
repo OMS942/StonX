@@ -32,7 +32,7 @@ TABLE_CAPTIONS = {"Typ wiadomości": "Wiadomości protokołu aplikacyjnego",
                   "Seria": "Serie eksperymentów E0–E7"}
 # równania ze szkicu (LaTeX w bloku kodu) -> format liniowy Worda
 EQUATIONS = {"B \\approx": "B≈MSS/RTT·√(3/(2p))",
-             "P_{odzysk}": "P_\"odzysk\"=(1-p)^K+K p (1-p)^(K-1)"}
+             "P_{odzysk}": "P_\"odzysk\"=(1-p)^K+K p (1-p)^K=(1-p)^K (1+K p)"}
 UNNUMBERED = {"Streszczenie", "Abstract", "Spis treści"}     # rozdziały bez numeru i poza spisem treści
 TOC_ONLY = {"Bibliografia", "Spis rysunków", "Spis tabel"}   # bez numeru, ale w spisie treści
 
