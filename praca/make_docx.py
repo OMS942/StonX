@@ -18,7 +18,7 @@ from pathlib import Path
 
 import win32com.client as win32
 
-TITLE_PL = "Analiza wydajności i bezpieczeństwa systemu klient–serwer w warunkach emulowanej sieci komputerowej"
+TITLE_PL = "Analiza wydajności i bezpieczeństwa systemu klient-serwer w warunkach emulowanej sieci komputerowej"
 TITLE_EN = "Analysis of performance and security of a client-server system in an emulated computer network"
 FIELD = "Elektronika i Telekomunikacja"
 FACULTY = "Wydział Informatyki, Elektroniki i Telekomunikacji"
@@ -29,10 +29,16 @@ SUPERVISOR = "dr hab. inż. Jerzy Domżał"
 # tabele bez podpisu w szkicu: pierwszy nagłówek -> podpis
 TABLE_CAPTIONS = {"Typ wiadomości": "Wiadomości protokołu aplikacyjnego",
                   "Wariant|Transport snapshotu": "Porównywane warianty przesyłania snapshotów",
-                  "Seria": "Serie eksperymentów E0–E7"}
+                  "Seria": "Serie eksperymentów E0-E7"}
 # równania ze szkicu (LaTeX w bloku kodu) -> format liniowy Worda
 EQUATIONS = {"B \\approx": "B≈MSS/RTT·√(3/(2p))",
-             "P_{odzysk}": "P_\"odzysk\"=(1-p)^K+K p (1-p)^K=(1-p)^K (1+K p)"}
+             "P_{odzysk}": "P_\"odzysk\"=(1-p)^K+K p (1-p)^K=(1-p)^K (1+K p)",
+             "\mathrm{RTTVAR}": "\"RTTVAR\"←3/4 \"RTTVAR\"+1/4 |\"SRTT\"-\"RTT\"|",
+             "\mathrm{SRTT}": "\"SRTT\"←7/8 \"SRTT\"+1/8 \"RTT\"",
+             "\mathrm{RTO}": "\"RTO\"=\"SRTT\"+4·\"RTTVAR\"",
+             "\mathrm{BDP}": "\"BDP\"=C·\"RTT\",    X=\"min\"(W/\"RTT\",C)",
+             "d_q": "d_q=(Q·L)/C",
+             "S \leftarrow": "S←\"max\"(0,S+z-K)"}
 UNNUMBERED = {"Streszczenie", "Abstract", "Spis treści"}     # rozdziały bez numeru i poza spisem treści
 TOC_ONLY = {"Bibliografia", "Spis rysunków", "Spis tabel"}   # bez numeru, ale w spisie treści
 
