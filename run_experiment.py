@@ -252,6 +252,8 @@ def parse_args():
     parser.add_argument("--feed-auth", choices=["none", "hmac", "ed25519"], default="none",
                         help="Uwierzytelnianie feedu multicast")
     parser.add_argument("--rudp-auth", action="store_true", help="RUDP: nonce w chunkach + ACK z HMAC")
+    parser.add_argument("--rudp-enc", action="store_true",
+                        help="RUDP: chunki szyfrowane AES-GCM kluczem transferu (włącza --rudp-auth, FEC zostaje)")
     parser.add_argument("--rate-limit", action="store_true", help="Token bucket: zlecenia i nieudane logowania")
     parser.add_argument("--detect", action="store_true", help="Detektor anomalii (CUSUM) z banem IP")
     parser.add_argument("--detect-zmax", default="3",
@@ -1026,7 +1028,8 @@ def main():
         "tls": int(args.tls),
         "pw_hash": int(args.pw_hash),
         "feed_auth": args.feed_auth,
-        "rudp_auth": int(args.rudp_auth),
+        "rudp_auth": int(args.rudp_auth or args.rudp_enc),
+        "rudp_enc": int(args.rudp_enc),
         "rate_limit": int(args.rate_limit),
         "detect": int(args.detect),
         "detect_zmax": args.detect_zmax if args.detect else "",
@@ -1088,7 +1091,8 @@ def main():
     env["STONX_TLS"] = "1" if args.tls else "0"
     env["STONX_PW_HASH"] = "1" if args.pw_hash else "0"
     env["STONX_FEED_AUTH"] = args.feed_auth
-    env["STONX_RUDP_AUTH"] = "1" if args.rudp_auth else "0"
+    env["STONX_RUDP_AUTH"] = "1" if args.rudp_auth or args.rudp_enc else "0"
+    env["STONX_RUDP_ENC"] = "1" if args.rudp_enc else "0"
     env["STONX_RATE_LIMIT"] = "1" if args.rate_limit else "0"
     env["STONX_DETECT"] = "1" if args.detect else "0"
     env["STONX_DETECT_ZMAX"] = args.detect_zmax

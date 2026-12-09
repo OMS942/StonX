@@ -81,6 +81,7 @@ def client_summary(run_dir, events):
         "cli_tls_handshake_ms_mean": statistics.fmean(tls) if tls else None,
         "cli_tls_handshake_ms_p95": _p(tls, 95),
         "cli_feed_rejected": rejected,
+        "cli_snap_auth_fail": sum(1 for e in events if e.get("event") == "snap_auth_fail"),
         "cli_feed_accepted": len(first),
     }
 

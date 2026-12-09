@@ -5,6 +5,8 @@
   STONX_PW_HASH=1       hasła na serwerze jako scrypt + sól zamiast tekstu jawnego
   STONX_FEED_AUTH=      none | hmac (klucz grupowy, 16 B znacznika) | ed25519 (podpis, 64 B)
   STONX_RUDP_AUTH=1     RUDP: klucz transferu w SNAPSHOT_REQ (po TLS), losowe nonce w chunku, ACK = HMAC(klucz, tid|idx|nonce)
+  STONX_RUDP_ENC=1      RUDP: chunk szyfrowany AES-128-GCM kluczem transferu (nonce wewnątrz szyfrogramu), włącza RUDP_AUTH;
+                        parity FEC liczona po szyfrogramie, więc FEC działa razem z uwierzytelnionymi ACK
   STONX_RATE_LIMIT=1    token bucket na zlecenia (per połączenie) i nieudane logowania (per IP)
   STONX_DETECT=1        detektor anomalii per IP (CUSUM na cechach ruchu) + ban (security_detect.py)
   STONX_CERT_DIR        katalog z ca.pem, server.pem, server.key (gen_certs())
@@ -23,7 +25,8 @@ import protocol
 TLS = os.environ.get("STONX_TLS", "0") == "1"
 PW_HASH = os.environ.get("STONX_PW_HASH", "0") == "1"
 FEED_AUTH = os.environ.get("STONX_FEED_AUTH", "none")
-RUDP_AUTH = os.environ.get("STONX_RUDP_AUTH", "0") == "1"
+RUDP_ENC = os.environ.get("STONX_RUDP_ENC", "0") == "1"
+RUDP_AUTH = RUDP_ENC or os.environ.get("STONX_RUDP_AUTH", "0") == "1"   # szyfrowanie wymaga klucza transferu
 RATE_LIMIT = os.environ.get("STONX_RATE_LIMIT", "0") == "1"
 DETECT = os.environ.get("STONX_DETECT", "0") == "1"
 CERT_DIR = Path(os.environ.get("STONX_CERT_DIR", Path(__file__).resolve().parent / "certs"))
@@ -173,6 +176,45 @@ class FeedVerifier:
 
 def rudp_mac(key, tid, idx, nonce):
     return hmac.new(key, struct.pack("!IH", tid, idx) + nonce, hashlib.sha256).digest()[:protocol.RUDP_MAC]
+
+
+# ============================================================
+# RUDP - SZYFROWANIE CHUNKÓW (STONX_RUDP_ENC)
+# ============================================================
+# Zamiast DTLS (brak w bibliotece standardowej Pythona): AES-128-GCM z kluczem transferu, który i tak idzie
+# w SNAPSHOT_REQ po TLS. Klucz jest nowy dla każdego transferu, a para (tid, idx) jest w nim unikalna, więc
+# IV = tid|idx|0 nie powtarza się dla różnych danych (retransmisja wysyła ten sam szyfrogram).
+# Nagłówek chunka (tid, idx, total) jest danymi dodatkowymi AEAD - nie da się przenieść chunka na inne miejsce.
+# Losowe nonce dowodu odbioru jest WEWNĄTRZ szyfrogramu: chunk odtworzony z XOR po deszyfrowaniu
+# daje nonce, więc odbiorca może go potwierdzić (przy samym RUDP_AUTH FEC musiał być wyłączony).
+
+_aead_cache = {}
+
+
+def _aead(key):
+    a = _aead_cache.get(key)
+    if a is None:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        if len(_aead_cache) > 512:
+            _aead_cache.clear()
+        a = _aead_cache[key] = AESGCM(key)
+    return a
+
+
+def _rudp_iv(tid, idx):
+    return struct.pack("!IH", tid, idx) + b"\0" * 6
+
+
+def rudp_seal(key, tid, idx, total, plaintext):
+    return _aead(key).encrypt(_rudp_iv(tid, idx), plaintext, protocol.SNAP_HDR.pack(tid, idx, total))
+
+
+def rudp_open(key, tid, idx, total, body):
+    """Zwraca tekst jawny albo None (zły klucz / chunk zmieniony lub podrobiony)."""
+    try:
+        return _aead(key).decrypt(_rudp_iv(tid, idx), body, protocol.SNAP_HDR.pack(tid, idx, total))
+    except Exception:
+        return None
 
 
 # ============================================================

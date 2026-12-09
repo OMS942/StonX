@@ -107,12 +107,25 @@ def S4b():
                    detect_zmax=zmax)
 
 
-SERIES = {f.__name__: f for f in (S1, S2, S3, S4, S4b, R)}
+def S5():
+    """Poufność snapshotów RUDP: chunki szyfrowane AES-128-GCM kluczem transferu (--rudp-enc).
+    Podsłuch (TLS na TCP) dla RUDP bez obrony / z uwierzytelnionymi ACK / z szyfrowaniem - czy saldo wycieka.
+    Koszt i zgodność z FEC przy 2% strat: D (FEC K=8) bez obrony, z --rudp-auth (FEC wyłączony) i z --rudp-enc
+    (FEC działa po szyfrogramie) oraz C2 z --rudp-enc (szyfrowanie bez FEC). Optimistic ACK przy --rudp-enc."""
+    for sec in [{}, {"rudp_auth": True}, {"rudp_enc": True}]:
+        yield dict(num_clients=5, delay="10ms", variant="C2", attack="sniff", attack_start=10, tls=True, **sec)
+    for variant, sec in [("D", {}), ("D", {"rudp_auth": True}), ("D", {"rudp_enc": True}), ("C2", {"rudp_enc": True})]:
+        yield dict(num_clients=5, delay="10ms", loss=2, variant=variant, tls=True, **sec)
+    yield dict(num_clients=5, delay="10ms", variant="C", queue=1000, snap_limit=50000, snap_freq=10, tls=True,
+               attack="optack", attack_start=20, rudp_enc=True)
+
+
+SERIES = {f.__name__: f for f in (S1, S2, S3, S4, S4b, S5, R)}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--series", default="S1", help="S1..S4, S4b (poprawka detektora), R (uzupełniająca), lista po przecinku albo 'all' (= S1..S4)")
+    ap.add_argument("--series", default="S1", help="S1..S4, S4b (poprawka detektora), S5 (szyfrowanie RUDP), R (uzupełniająca), lista po przecinku albo 'all' (= S1..S4)")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--out", default=RESULTS_ROOT)

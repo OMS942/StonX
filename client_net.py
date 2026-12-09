@@ -80,6 +80,7 @@ class StonXClient:
         self.tls_ctx = security.client_context() if security.TLS else None
         self.feed_verifier = None   # ustawiany po MSG_FEED_KEY (STONX_FEED_AUTH != none)
         self.snap_keys = {}         # request_id -> klucz transferu RUDP (STONX_RUDP_AUTH)
+        self.snap_auth_fail = 0     # chunki RUDP odrzucone przez AES-GCM (STONX_RUDP_ENC)
         # S3, złośliwy klient: po każdym chunku potwierdza N kolejnych, jeszcze nieodebranych (optimistic ACK)
         self.optack = int(os.environ.get("STONX_CLIENT_OPTACK", "0"))
         self.optack_sent = 0
@@ -396,9 +397,14 @@ class StonXClient:
                 "total": total, "parts": {}, "bytes": 0, "first_ns": now, "last_ns": now,
                 "dups": 0, "dup_bytes": 0, "acks": 0, "ack_bytes": 0,
                 "parity": {}, "parity_rx": 0, "parity_bytes": 0, "fec_recovered": 0, "fec_multi_loss": 0,
+                "plain": {},   # RUDP_ENC: idx -> dane po deszyfrowaniu (parts trzyma szyfrogram dla XOR)
             }
         rx["last_ns"] = now
         return rx
+
+    def _snap_open(self, tid, idx, total, body):
+        key = self.snap_keys.get(tid)
+        return security.rudp_open(key, tid, idx, total, body) if key else None
 
     def _ack_mac(self, tid, idx, nonce):
         key = self.snap_keys.get(tid)
@@ -418,9 +424,21 @@ class StonXClient:
             idx = missing[0]
             data = protocol.xor_chunks([par] + [rx["parts"][i] for i in range(start, start + k) if i != idx],
                                        protocol.SNAP_CHUNK)
-            rx["parts"][idx] = data[:last_len] if idx == rx["total"] - 1 else data
+            data = data[:last_len] if idx == rx["total"] - 1 else data
+            nonce = b""
+            if security.RUDP_ENC:
+                # odtworzony szyfrogram: deszyfrowanie daje nonce -> uwierzytelniony ACK także dla chunka z FEC
+                plain = self._snap_open(tid, idx, rx["total"], data)
+                if plain is None:
+                    self.snap_auth_fail += 1
+                    self.record_metric("snap_auth_fail", "snap_data", request_id=tid, sequence=idx,
+                                       detail="fec")
+                    del rx["parity"][start]
+                    return len(missing)
+                nonce, rx["plain"][idx] = plain[:protocol.RUDP_NONCE], plain[protocol.RUDP_NONCE:]
+            rx["parts"][idx] = data
             rx["fec_recovered"] += 1
-            self._send_snap_ack(rx, tid, idx, addr, protocol.ACK_FEC_RECOVERED)
+            self._send_snap_ack(rx, tid, idx, addr, protocol.ACK_FEC_RECOVERED, nonce=nonce)
             self.record_metric("fec_recovered", "snap_data", request_id=tid, sequence=idx)
         if len(missing) <= 1:
             del rx["parity"][start]
@@ -430,7 +448,8 @@ class StonXClient:
         if len(rx["parts"]) == rx["total"]:
             del self.snap_rx[tid]
             self.snap_done.append(tid)
-            full = b"".join(rx["parts"][i] for i in range(rx["total"]))
+            src = rx["plain"] if security.RUDP_ENC else rx["parts"]
+            full = b"".join(src[i] for i in range(rx["total"]))
             self._on_snapshot(tid, full, rx)
 
     def snap_loop(self):
@@ -466,8 +485,18 @@ class StonXClient:
                 continue
             tid, idx, total, chunk = protocol.unpack_snap_data(data[5:5 + m_len])
             nonce = b""
-            if security.RUDP_AUTH:
+            body = chunk                 # postać z sieci (przy RUDP_ENC szyfrogram) - z niej liczy się XOR FEC
+            if security.RUDP_ENC:
+                plain = self._snap_open(tid, idx, total, chunk)
+                if plain is None:        # zły znacznik GCM: chunk podrobiony/zmieniony - bez ACK
+                    self.snap_auth_fail += 1
+                    self.record_metric("snap_auth_fail", "snap_data", request_id=tid, sequence=idx,
+                                       bytes_count=len(data))
+                    continue
+                nonce, chunk = plain[:protocol.RUDP_NONCE], plain[protocol.RUDP_NONCE:]
+            elif security.RUDP_AUTH:
                 nonce, chunk = chunk[:protocol.RUDP_NONCE], chunk[protocol.RUDP_NONCE:]
+                body = chunk
 
             if tid in self.snap_done:   # spóźniony duplikat (ACK zgubiony / retx po komplecie)
                 self.sock_UDP_snap.sendto(protocol.pack_snap_ack(tid, idx, 0, self._ack_mac(tid, idx, nonce)), addr)
@@ -487,7 +516,9 @@ class StonXClient:
                 rx["dups"] += 1
                 rx["dup_bytes"] += len(data)
                 continue
-            rx["parts"][idx] = chunk
+            rx["parts"][idx] = body
+            if security.RUDP_ENC:
+                rx["plain"][idx] = chunk
             rx["bytes"] += len(data)
             for start in [st for st, (k, _, _) in rx["parity"].items() if st <= idx < st + k]:
                 self._try_fec(rx, tid, start, addr)

@@ -115,6 +115,8 @@ server_metrics = {
     'sec_feed_auth_bytes': 0,
     'sec_rudp_auth': security.RUDP_AUTH,
     'sec_rudp_ack_rejected': 0,
+    'sec_rudp_enc': security.RUDP_ENC,
+    'sec_rudp_overhead_bytes': 0,   # nonce + znacznik GCM w chunkach RUDP (z retransmisjami)
     'sec_rudp_req_rejected': 0,
     'sec_rate_limit': security.RATE_LIMIT,
     'sec_detect': security.DETECT,
@@ -489,7 +491,8 @@ def rudp_transfer(ip, udp_port, request_id, snap_payload, user, auth_key=None):
 
     try:
         st = snapshot_udp.run(ip, udp_port, request_id, snap_payload,
-                              snapshot_udp.cc_for(ip), on_event=on_event, auth_key=auth_key)
+                              snapshot_udp.cc_for(ip), on_event=on_event, auth_key=auth_key,
+                              enc=security.RUDP_ENC)
     except Exception:
         log.exception('RUDP transfer error')
         with metrics_lock:
@@ -514,6 +517,7 @@ def rudp_transfer(ip, udp_port, request_id, snap_payload, user, auth_key=None):
         m['rudp_parity_bytes'] += st['parity_bytes']
         m['rudp_fec_acks'] += st['fec_acks']
         m['sec_rudp_ack_rejected'] += st.get('ack_rejected', 0)
+        m['sec_rudp_overhead_bytes'] += st.get('sec_bytes', 0)
 
 
 # ============================================================

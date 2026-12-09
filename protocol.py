@@ -164,6 +164,7 @@ def unpack_snapshot_req(data):
 
 RUDP_NONCE = 8   # losowe nonce chunka (STONX_RUDP_AUTH): ACK musi je znać -> dowód odbioru
 RUDP_MAC = 8     # obcięty HMAC w ACK
+RUDP_TAG = 16    # znacznik AES-GCM chunka (STONX_RUDP_ENC)
 
 
 def pack_snap_data(tid, idx, total, chunk, nonce=b""):

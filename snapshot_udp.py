@@ -168,22 +168,30 @@ def _parity_msgs(tid, parts, k):
 
 
 def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None, on_event=_noop, fec_k=None,
-                  auth_key=None):
+                  auth_key=None, enc=False):
     """on_event(direction, msg_type, size, sequence) - callback do logu zdarzeń serwera."""
     srtt = getattr(cc, "srtt", None)
     rttvar = getattr(cc, "rttvar", None)
     rto = max(getattr(cc, "rto", rto), MIN_RTO)
 
-    # auth_key: nonce (8 B) w każdym chunku zmniejsza dane w datagramie, żeby nie przekroczyć MTU
-    chunk = protocol.SNAP_CHUNK - (protocol.RUDP_NONCE if auth_key else 0)
+    # auth_key: nonce (8 B) w każdym chunku zmniejsza dane w datagramie, żeby nie przekroczyć MTU;
+    # enc: dodatkowo znacznik AES-GCM (16 B), nonce szyfrowane razem z danymi
+    enc = bool(enc and auth_key)
+    sec_per_chunk = (protocol.RUDP_NONCE if auth_key else 0) + (protocol.RUDP_TAG if enc else 0)
+    chunk = protocol.SNAP_CHUNK - sec_per_chunk
     parts = [payload[i:i + chunk] for i in range(0, len(payload), chunk)] or [b""]
     total = len(parts)
     nonces = [secrets.token_bytes(protocol.RUDP_NONCE) for _ in parts] if auth_key else [b""] * total
-    msgs = [protocol.pack_snap_data(tid, i, total, p, nonces[i]) for i, p in enumerate(parts)]
+    if enc:
+        import security
+        bodies = [security.rudp_seal(auth_key, tid, i, total, nonces[i] + p) for i, p in enumerate(parts)]
+    else:
+        bodies = [nonces[i] + p for i, p in enumerate(parts)]
+    msgs = [protocol.pack_snap_data(tid, i, total, b) for i, b in enumerate(bodies)]
     fec_k = FEC_K if fec_k is None else fec_k
-    if auth_key:
-        fec_k = 0   # chunk odtworzony z XOR nie ma nonce -> odbiorca nie umie go potwierdzić (rozszerzenie: XOR nonce w parity)
-    parity = _parity_msgs(tid, parts, fec_k) if fec_k > 0 and total > 1 else {}
+    if auth_key and not enc:
+        fec_k = 0   # chunk odtworzony z XOR nie ma nonce -> odbiorca nie umie go potwierdzić (enc: nonce w szyfrogramie)
+    parity = _parity_msgs(tid, bodies, fec_k) if fec_k > 0 and total > 1 else {}
 
     sock = _make_socket()
     sock.connect((ip, port))
@@ -196,7 +204,8 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
     stats = {"parts": total, "bytes": len(payload), "sent": 0, "retx": 0,
              "timeouts": 0, "fast_retx": 0, "losses": 0,
              "data_bytes": 0, "retx_bytes": 0, "ack_bytes": 0, "acks": 0,
-             "parity_sent": 0, "parity_bytes": 0, "fec_acks": 0, "ack_rejected": 0, "ok": False}
+             "parity_sent": 0, "parity_bytes": 0, "fec_acks": 0, "ack_rejected": 0, "ok": False,
+             "sec_bytes": 0, "enc": int(enc)}   # sec_bytes: nonce + znacznik GCM we wszystkich wysłanych chunkach
     t0 = time.monotonic()
 
     def mark(event):
@@ -214,6 +223,7 @@ def send_snapshot(ip, port, tid, payload, cc, rto=0.2, max_retries=8, trace=None
         sock.send(msgs[idx])
         n = len(msgs[idx])
         stats["sent"] += 1
+        stats["sec_bytes"] += sec_per_chunk
         if retx:
             stats["retx"] += 1
             stats["retx_bytes"] += n
@@ -330,11 +340,12 @@ def security_mac(key, tid, idx, nonce):
     return security.rudp_mac(key, tid, idx, nonce)
 
 
-def run(ip, port, tid, payload, cc, on_event=_noop, auth_key=None):
+def run(ip, port, tid, payload, cc, on_event=_noop, auth_key=None, enc=False):
     """Jeden transfer na klienta naraz (wspólny stan CC), kolejne czekają na lock."""
     trace = []
     with cc.lock:
-        stats = send_snapshot(ip, port, tid, payload, cc, trace=trace, on_event=on_event, auth_key=auth_key)
+        stats = send_snapshot(ip, port, tid, payload, cc, trace=trace, on_event=on_event, auth_key=auth_key,
+                              enc=enc)
     _write_trace([(f"{wall:.6f}", ns, ip, tid, CC_SPEC, f"{t:.3f}", f"{w:.3f}", infl,
                    srtt if srtt == "" else f"{srtt:.3f}", ev)
                   for wall, ns, t, w, infl, srtt, ev in trace])
