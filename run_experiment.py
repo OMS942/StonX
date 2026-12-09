@@ -254,6 +254,8 @@ def parse_args():
     parser.add_argument("--rudp-auth", action="store_true", help="RUDP: nonce w chunkach + ACK z HMAC")
     parser.add_argument("--rate-limit", action="store_true", help="Token bucket: zlecenia i nieudane logowania")
     parser.add_argument("--detect", action="store_true", help="Detektor anomalii (CUSUM) z banem IP")
+    parser.add_argument("--detect-zmax", default="3",
+                        help="Górny limit z w jednym oknie CUSUM (domyślnie 3); inf = wersja pierwotna bez limitu")
 
 
     # Parametry zapisu
@@ -1027,6 +1029,7 @@ def main():
         "rudp_auth": int(args.rudp_auth),
         "rate_limit": int(args.rate_limit),
         "detect": int(args.detect),
+        "detect_zmax": args.detect_zmax if args.detect else "",
     }
 
     if hasattr(args, 'output_dir') and args.output_dir:
@@ -1088,6 +1091,7 @@ def main():
     env["STONX_RUDP_AUTH"] = "1" if args.rudp_auth else "0"
     env["STONX_RATE_LIMIT"] = "1" if args.rate_limit else "0"
     env["STONX_DETECT"] = "1" if args.detect else "0"
+    env["STONX_DETECT_ZMAX"] = args.detect_zmax
     env["STONX_CERT_DIR"] = str(BASE_DIR / "certs")
     env["STONX_SERVER_IP"] = SERVER_IP.split("/")[0]
     if args.tls or args.attack != "none":

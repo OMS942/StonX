@@ -71,9 +71,10 @@ def S4():
     for attack, (rl, det) in itertools.product(["flood", "multiconn", "bruteforce"],
                                                [(False, False), (True, False), (True, True)]):
         yield dict(num_clients=10, delay="10ms", variant="A", attack=attack, attack_start=20, pw_hash=True,
-                   rate_limit=rl, detect=det)
+                   rate_limit=rl, detect=det, detect_zmax="inf" if det else None)
     for clients in [10, 20]:
-        yield dict(num_clients=clients, delay="10ms", variant="A", pw_hash=True, rate_limit=True, detect=True)
+        yield dict(num_clients=clients, delay="10ms", variant="A", pw_hash=True, rate_limit=True, detect=True,
+                   detect_zmax="inf")
 
 
 def R():
@@ -89,15 +90,29 @@ def R():
     for auth in ["none", "hmac", "ed25519"]:
         yield dict(base, num_clients=20, delay="10ms", tls=True, feed_auth=auth)
     for clients in [10, 20]:
-        yield dict(base, num_clients=clients, delay="10ms", pw_hash=True, rate_limit=True, detect=True)
+        yield dict(base, num_clients=clients, delay="10ms", pw_hash=True, rate_limit=True, detect=True,
+                   detect_zmax="inf")
 
 
-SERIES = {f.__name__: f for f in (S1, S2, S3, S4, R)}
+def S4b():
+    """Poprawka detektora: limit wkładu jednego okna CUSUM (z <= zmax). Pierwotny detektor (zmax=inf) banował
+    uczciwych klientów przy zapchanym łączu (20 klientów, snapshoty co 2 s), bo po zatorze TCP oddaje zaległe
+    zlecenia naraz. Tu: te same ataki co w S4 z token bucket + detektorem dla zmax 3 i 4 (czas wykrycia) oraz
+    ruch bez ataku, 10 i 20 klientów, dla zmax inf/4/3 (fałszywe bany). Wyniki zmax=inf z atakiem: seria S4."""
+    for attack, zmax in itertools.product(["flood", "multiconn", "bruteforce"], ["4", "3"]):
+        yield dict(num_clients=10, delay="10ms", variant="A", attack=attack, attack_start=20, pw_hash=True,
+                   rate_limit=True, detect=True, detect_zmax=zmax)
+    for clients, zmax in itertools.product([10, 20], ["inf", "4", "3"]):
+        yield dict(num_clients=clients, delay="10ms", variant="A", pw_hash=True, rate_limit=True, detect=True,
+                   detect_zmax=zmax)
+
+
+SERIES = {f.__name__: f for f in (S1, S2, S3, S4, S4b, R)}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--series", default="S1", help="S1..S4, R (uzupełniająca), lista po przecinku albo 'all' (= S1..S4)")
+    ap.add_argument("--series", default="S1", help="S1..S4, S4b (poprawka detektora), R (uzupełniająca), lista po przecinku albo 'all' (= S1..S4)")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--out", default=RESULTS_ROOT)

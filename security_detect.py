@@ -9,8 +9,14 @@ wszystkich klientów, potem zamrażany (uczenie w trakcie ataku pozwoliłoby nap
 
 Dla każdej cechy jednostronny CUSUM (Page, 1954) na wyniku standaryzowanym z = (x - mu) / sigma:
   S = max(0, S + z - K);  alarm, gdy S > H
-Pojedynczy skok (zalew) przekracza H od razu, małe ale trwałe przesunięcie (np. 3x normalna liczba zleceń
-rozłożona na wiele połączeń - każde pod limitem token bucket) kumuluje się w ciągu kilku okien.
+Małe ale trwałe przesunięcie (np. 3x normalna liczba zleceń rozłożona na wiele połączeń - każde pod limitem
+token bucket) kumuluje się w ciągu kilku okien.
+
+Wkład jednego okna jest ograniczony: z <= ZMAX (STONX_DETECT_ZMAX, domyślnie 3, "inf" = wersja pierwotna).
+Bez limitu pojedynczy skok przekraczał H od razu, co przy zapchanym łączu dawało fałszywe bany: po zatorze
+TCP oddaje zaległe zlecenia uczciwego klienta naraz (do ~250 w jednym oknie). Z limitem ban wymaga podwyższonej
+wartości przez co najmniej ceil(H / (ZMAX - K)) okien z rzędu (ZMAX=3, K=1, H=8: 5 okien = 2,5 s), więc
+jednorazowy skok po zatorze nie wystarcza, a trwały zalew nadal jest wykrywany - wolniej.
 """
 import csv
 import os
@@ -24,6 +30,7 @@ WARMUP_S = float(os.environ.get("STONX_DETECT_WARMUP", 8.0))
 K = float(os.environ.get("STONX_DETECT_K", 1.0))       # tolerancja (w odchyleniach) zanim S zacznie rosnąć
 H = float(os.environ.get("STONX_DETECT_H", 8.0))       # próg alarmu
 BAN_S = float(os.environ.get("STONX_DETECT_BAN", 60.0))
+ZMAX = float(os.environ.get("STONX_DETECT_ZMAX", 3.0))   # górny limit z w jednym oknie; inf = bez limitu
 FEATURES = ("orders", "conns", "login_fail")
 
 
@@ -42,7 +49,7 @@ class Detector:
         with open(self.bans_file, "w", newline="", encoding="utf-8") as f:
             csv.writer(f, delimiter=";").writerow(
                 ["timestamp_wall", "timestamp_mono_ns", "ip", "feature", "value", "cusum", "mu", "sigma"])
-        self.stats = {"sec_detect_windows": 0, "sec_bans": 0}
+        self.stats = {"sec_detect_windows": 0, "sec_bans": 0, "sec_detect_zmax": ZMAX if ZMAX != float("inf") else -1}
         threading.Thread(target=self._loop, daemon=True).start()
 
     def add(self, ip, feature, n=1):
@@ -86,7 +93,8 @@ class Detector:
                 s = self.cusum[ip]
                 for f in FEATURES:
                     mu, sigma = self.profile[f]
-                    s[f] = max(0.0, s[f] + (c[f] - mu) / sigma - K)
+                    z = min((c[f] - mu) / sigma, ZMAX)
+                    s[f] = max(0.0, s[f] + z - K)
                     if s[f] > H:
                         self._ban(ip, f, c[f], s[f], mu, sigma)
                         break
