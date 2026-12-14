@@ -388,7 +388,7 @@ def fig_e4_theory(d, out):
         gk = g.loc[k]
         ax.plot(gk.index, gk.values * 100, color=SERIES_COLORS[i], marker=list(MARKER.values())[i], ms=6,
                 ls="none", label=f"K = {k}")
-    ax.plot([], [], color=MUTED, lw=1, ls=":", label="teoria: (1-p_ścieżki)^K")
+    ax.plot([], [], color=MUTED, lw=1, ls=":", label="teoria: $(1-p_s)^K$")
     ax.set_xlabel("straty ustawione na łączu [%] (na ścieżce ≈ 2×)")
     ax.set_ylabel("odtworzone z FEC [% utraconych]")
     ax.set_ylim(0, 100)

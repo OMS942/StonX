@@ -29,10 +29,11 @@ SUPERVISOR = "dr hab. inż. Jerzy Domżał"
 # tabele bez podpisu w szkicu: pierwszy nagłówek -> podpis
 TABLE_CAPTIONS = {"Typ wiadomości": "Wiadomości protokołu aplikacyjnego",
                   "Wariant|Transport snapshotu": "Porównywane warianty przesyłania snapshotów",
+                  "Seria|Przedmiot pomiaru": "Serie pomiarów bezpieczeństwa S0-S5",
                   "Seria": "Serie eksperymentów E0-E7"}
 # równania ze szkicu (LaTeX w bloku kodu) -> format liniowy Worda
-EQUATIONS = {"B \\approx": "B≈MSS/RTT·√(3/(2p))",
-             "P_{odzysk}": "P_\"odzysk\"=(1-p)^K+K p (1-p)^K=(1-p)^K (1+K p)",
+EQUATIONS = {"B \\approx": "B≈MSS/RTT·√(3/(2p_s ))",
+             "P_{odzysk}": "P_\"odzysk\"=(1-p_s )^K+K p_s (1-p_s )^K=(1-p_s )^K (1+K p_s )",
              "\mathrm{RTTVAR}": "\"RTTVAR\"←3/4 \"RTTVAR\"+1/4 |\"SRTT\"-\"RTT\"|",
              "\mathrm{SRTT}": "\"SRTT\"←7/8 \"SRTT\"+1/8 \"RTT\"",
              "\mathrm{RTO}": "\"RTO\"=\"SRTT\"+4·\"RTTVAR\"",
@@ -150,6 +151,23 @@ def fit_title(doc):
         ps[idx].Range.Delete()
 
 
+def subscripts(doc, start):
+    """p_s w tekście -> p z indeksem dolnym s, )^K i )^2 -> indeks górny."""
+    r = doc.Range(start, doc.Content.End)
+    while r.Find.Execute("p_s", True, True):        # MatchCase, MatchWholeWord
+        a = r.Start + 1
+        doc.Range(a, a + 2).Text = "s"              # podmiana, bo Delete() dokłada spację
+        doc.Range(a, a + 1).Font.Subscript = True
+        r = doc.Range(a + 1, doc.Content.End)
+    for power in ("K", "2"):                        # (1 - p_s)^K, (1 - p)^2 -> indeks górny
+        r = doc.Range(start, doc.Content.End)
+        while r.Find.Execute(f")^^{power}", True):  # „^^” to w Wordzie znak „^”
+            a = r.Start + 1
+            doc.Range(a, a + 2).Text = power
+            doc.Range(a, a + 1).Font.Superscript = True
+            r = doc.Range(a + 1, doc.Content.End)
+
+
 def build(body, title_doc, out, autor, opiekun, pdf):
     word = win32.DispatchEx("Word.Application")
     word.Visible = False
@@ -160,6 +178,7 @@ def build(body, title_doc, out, autor, opiekun, pdf):
         shutil.copy2(title_doc, src)
         doc = word.Documents.Open(str(src))
         doc.SaveAs2(str(out), WD["docx"], CompatibilityMode=15)
+        doc.SetCompatibilityMode(15)    # inaczej zostaje tryb Worda 2003 i zapis zamienia równania na obrazki
 
         replace_all(doc, "<Tytuł pracy w języku tekstu pracy>", TITLE_PL)
         replace_all(doc, "<Tytuł pracy w języku polskim albo angielskim>", TITLE_EN)
@@ -327,6 +346,8 @@ def build(body, title_doc, out, autor, opiekun, pdf):
             # odstęp pod tabelą
             nxt = doc.Range(t.Range.End, t.Range.End).Paragraphs(1)
             nxt.SpaceBefore = 10
+
+        subscripts(doc, start)
 
         # 4) bibliografia w stylu [n]
         bib = next((c for c in chapters if text(c) == "Bibliografia"), None)
