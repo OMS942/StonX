@@ -185,7 +185,7 @@ def fig_b_scale(b, out):
     axes[1].set_ylabel("CPU procesu serwera, średnio [%]")
     axes[1].axhline(100, color=MUTED, lw=0.8, ls=":")
     axes[0].legend(fontsize=7)
-    fig.suptitle("System bazowy: nasycenie serwera (100 Mb/s, opóźnienie 0); pas = 5–10 tys. zleceń/s",
+    fig.suptitle("System bazowy: nasycenie serwera (100 Mb/s, opóźnienie 0); pas = 5-10 tys. zleceń/s",
                  fontsize=9.5)
     fig.tight_layout()
     fig.savefig(out / "b4_saturation.png")
@@ -260,7 +260,8 @@ def fig_e1(d, out):
         ax.set_xlabel("straty pakietów [%]")
         ax.set_title(f"RTT {2 * delay} ms", fontsize=9, color=INK)
     axes[0].set_ylabel("czas pobrania snapshotu, mediana [s]")
-    axes[1].legend(fontsize=7, loc="upper left")
+    h, l = axes[0].get_legend_handles_labels()
+    fig.legend(h, l, fontsize=7, loc="lower center", ncol=5, bbox_to_anchor=(0.5, -0.06))
     fig.suptitle("E1: czas pobrania snapshotu 200 KB a straty (3 klientów, 10 Mb/s)", fontsize=9.5)
     fig.tight_layout()
     prelim_note(fig, vs)
@@ -321,7 +322,8 @@ def fig_e3(d, out):
     axes[0].text(110, 2.0, "BDP ≈ 105\nchunków", fontsize=7, color=MUTED)
     axes[0].set_xlabel("okno W [chunki]")
     axes[0].set_ylabel("przepływność transferu [Mb/s]")
-    axes[0].legend(fontsize=6.5, loc="lower right")
+    h, l = axes[0].get_legend_handles_labels()
+    fig.legend(h, l, fontsize=7, loc="lower center", ncol=2, bbox_to_anchor=(0.5, -0.11))
     bars = axes[1].bar([str(w) for w in g.index], g.retx, color=COLOR["B"], edgecolor="white", linewidth=2)
     bar_labels(axes[1], bars)
     axes[1].set_xlabel("okno W [chunki]")
@@ -343,20 +345,22 @@ def fig_e4(d, out):
     x_of = lambda ks: [str(k) if k else "bez" for k in ks]   # noqa: E731
     g5 = e[e.loss_percent == 5].groupby("k").agg(fec=("overhead_fec", "mean"), retx=("overhead_retx", "mean"))
     x = x_of(g5.index)
-    axes[0].bar(x, g5.fec * 100, color=COLOR["D"], edgecolor="white", linewidth=2, label="parity")
+    axes[0].bar(x, g5.fec * 100, color=COLOR["D"], edgecolor="white", linewidth=2, label="parzystość")
     axes[0].bar(x, g5.retx * 100, bottom=g5.fec * 100, color=SERIES_COLORS[1], edgecolor="white",
                 linewidth=2, label="retransmisje")
     axes[0].set_ylabel("narzut [% danych użytecznych]")
     axes[0].set_xlabel("K (5% strat)")
-    axes[0].legend(fontsize=7)
+    axes[0].set_ylim(0, 52)     # miejsce na legendę nad słupkami
+    axes[0].legend(fontsize=7, loc="upper right")
     for ax, loss in zip(axes[1:], losses):
         g = e[e.loss_percent == loss].groupby("k").snap_rtt_p50_ms.mean() / 1000
         cols = [COLOR["C2"] if k == 0 else COLOR["D"] for k in g.index]
         bars = ax.bar(x_of(g.index), g.values, color=cols, edgecolor="white", linewidth=2)
         bar_labels(ax, bars, "{:.2f}")
+        ax.margins(y=0.12)
         ax.set_xlabel(f"K ({loss}% strat)")
         ax.set_title(f"czas pobrania, mediana [s]", fontsize=9, color=INK)
-    fig.suptitle("E4: FEC XOR (D) vs C2 bez FEC (3 klientów, RTT 100 ms) — narzut a czas pobrania",
+    fig.suptitle("E4: FEC XOR (D) vs C2 bez FEC (3 klientów, RTT 100 ms), narzut a czas pobrania",
                  fontsize=9.5)
     fig.tight_layout()
     prelim_note(fig, ["D"])
@@ -384,12 +388,12 @@ def fig_e4_theory(d, out):
         gk = g.loc[k]
         ax.plot(gk.index, gk.values * 100, color=SERIES_COLORS[i], marker=list(MARKER.values())[i], ms=6,
                 ls="none", label=f"K = {k}")
-    ax.plot([], [], color=MUTED, lw=1, ls=":", label="teoria: (1−p_ścieżki)^K")
+    ax.plot([], [], color=MUTED, lw=1, ls=":", label="teoria: (1-p_ścieżki)^K")
     ax.set_xlabel("straty ustawione na łączu [%] (na ścieżce ≈ 2×)")
-    ax.set_ylabel("utraconych chunków odtworzonych z FEC [%]")
+    ax.set_ylabel("odtworzone z FEC [% utraconych]")
     ax.set_ylim(0, 100)
     ax.legend(fontsize=7)
-    ax.set_title("E4: skuteczność FEC XOR — pomiar (punkty) a teoria (linie)", fontsize=9.5)
+    ax.set_title("E4: skuteczność FEC XOR, pomiar (punkty) a teoria (linie)", fontsize=9.5)
     fig.tight_layout()
     fig.savefig(out / "e4_fec_theory.png")
     plt.close(fig)
